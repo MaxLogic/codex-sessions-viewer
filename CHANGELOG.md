@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+- `query search` chooses its page on narrow columns and reads message text and
+  snippets only for the returned rows. With project, path, harness or machine
+  filters it can start from the matching sessions instead of every full-text
+  hit. Common terms ran 0.1-0.5 s instead of up to 5.7 s on a 2.28 M-message
+  copy; pages and cursors are unchanged.
+
+- Query errors now carry a `code` (`usage`, `refused`, `not_found`, `timeout`,
+  `failed`). The hub's `/v1/query` answers 400, 403, 404, 504 or 500 with the
+  original message instead of 404 "query failed", and the CLI waits 30 s for
+  the hub, beyond the 10 s query limit.
+
+- `query status` adds `message_search_index` (`ready`, `legacy_backfill`), so a
+  database created empty no longer looks like an unfinished search backfill.
+
 - Removed `sqlite3_flutter_libs`. The Dart `sqlite3` package bundles SQLite through its native-asset hook (CXV-226).
 
 - Updated the Dart SQLite package to 3.9.2, which fixes duplicate native

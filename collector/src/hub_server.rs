@@ -224,6 +224,7 @@ fn reason(status: u16) -> &'static str {
         500 => "Internal Server Error",
         501 => "Not Implemented",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Status",
     }
 }
@@ -731,19 +732,24 @@ fn allowed_query_arguments(args: &[String]) -> bool {
     index == args.len()
 }
 
-fn remote_query(data_root: &Path, config: &HubConfig, value: Value) -> Result<Value, HttpError> {
-    let query_request: RemoteQuery =
-        serde_json::from_value(value).map_err(|_| (400, "invalid query envelope".to_owned()))?;
+/// Errors carry the query's error class in `code` (see `QueryError::code`).
+fn remote_query(data_root: &Path, config: &HubConfig, value: Value) -> Result<Value, (u16, Value)> {
+    let query_request: RemoteQuery = serde_json::from_value(value)
+        .map_err(|_| reply_error(400, "usage", "invalid query envelope"))?;
     if query_request.protocol != HUB_PROTOCOL_VERSION {
-        return Err((409, "unsupported hub protocol version".to_owned()));
+        return Err(reply_error(
+            409,
+            "refused",
+            "unsupported hub protocol version",
+        ));
     }
     if !config.machines.contains_key(&query_request.machine) {
-        return Err((404, "unknown machine".to_owned()));
+        return Err(reply_error(404, "not_found", "unknown machine"));
     }
     let path = machine_db(data_root, &query_request.machine);
     let mut args = query_request.args;
     if !allowed_query_arguments(&args) {
-        return Err((400, "invalid query arguments".to_owned()));
+        return Err(reply_error(400, "usage", "invalid query arguments"));
     }
     args.extend([
         "--db".to_owned(),
@@ -755,21 +761,52 @@ fn remote_query(data_root: &Path, config: &HubConfig, value: Value) -> Result<Va
     let mut err = Vec::new();
     let code = query::run(&args, &mut out, &mut err);
     if code != 0 {
-        let status = match code {
-            2 => 400,
-            3 => 403,
-            _ => 404,
-        };
-        return Err((status, "query failed".to_owned()));
+        return Err(query_failure(code, &err, &path, &query_request.machine));
     }
-    let mut payload: Value =
-        serde_json::from_slice(&out).map_err(|_| (500, "invalid query response".to_owned()))?;
+    let mut payload: Value = serde_json::from_slice(&out)
+        .map_err(|_| reply_error(500, "failed", "invalid query response"))?;
     if let Value::Object(fields) = &mut payload {
         fields.remove("database");
         fields.insert("machine".to_owned(), json!(query_request.machine));
         fields.insert("hub_protocol".to_owned(), json!(HUB_PROTOCOL_VERSION));
     }
     Ok(payload)
+}
+
+fn reply_error(status: u16, code: &str, message: &str) -> (u16, Value) {
+    (status, json!({"error": message, "code": code}))
+}
+
+/// The status and body for a failed `query::run`: its error class picks the
+/// status (a timeout is 504, not a missing resource), and its message is
+/// kept with the hub's own database path replaced.
+fn query_failure(exit_code: i32, stderr: &[u8], database: &Path, machine: &str) -> (u16, Value) {
+    let first_line = String::from_utf8_lossy(stderr)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let reported: Value = serde_json::from_str(&first_line).unwrap_or(Value::Null);
+    let code = reported["code"].as_str().unwrap_or(match exit_code {
+        2 => "usage",
+        3 => "refused",
+        _ => "failed",
+    });
+    let status = match code {
+        "usage" => 400,
+        "refused" => 403,
+        "not_found" => 404,
+        "timeout" => 504,
+        _ => 500,
+    };
+    let message = reported["error"]
+        .as_str()
+        .unwrap_or("query failed")
+        .replace(
+            &database.display().to_string(),
+            &format!("the hub database of {machine}"),
+        );
+    reply_error(status, code, &message)
 }
 
 fn remote_usage(data_root: &Path, config: &HubConfig, value: Value) -> Result<Value, HttpError> {
@@ -978,9 +1015,13 @@ fn handle(
                 Err((status, code, message)) => (status, json!({"error": message, "code": code})),
             }
         }
-        ("POST", "/v1/query") => {
-            reply(parse_json(&body).and_then(|value| remote_query(data_root, config, value)))
-        }
+        ("POST", "/v1/query") => match parse_json(&body) {
+            Ok(value) => match remote_query(data_root, config, value) {
+                Ok(payload) => (200, payload),
+                Err(failure) => failure,
+            },
+            Err((status, message)) => reply_error(status, "usage", &message),
+        },
         ("POST", "/v1/usage") => {
             reply(parse_json(&body).and_then(|value| remote_usage(data_root, config, value)))
         }
@@ -1021,6 +1062,46 @@ fn decode_upload(body: &[u8]) -> Result<Vec<u8>, IngestError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_failures_keep_their_class_and_message_without_the_hub_path() {
+        let database = Path::new("/srv/hub/data/m1.sqlite");
+        let stderr = |value: Value| format!("{value}\n\nUSAGE...").into_bytes();
+        let (status, body) = query_failure(
+            1,
+            &stderr(
+                json!({"error": "The query took longer than 10 seconds and was stopped.", "code": "timeout", "exit_code": 1}),
+            ),
+            database,
+            "m1",
+        );
+        assert_eq!(status, 504);
+        assert_eq!(body["code"], "timeout");
+        assert_eq!(
+            body["error"],
+            "The query took longer than 10 seconds and was stopped."
+        );
+        let (status, body) = query_failure(
+            1,
+            &stderr(
+                json!({"error": format!("No database at {}.", database.display()), "code": "not_found"}),
+            ),
+            database,
+            "m1",
+        );
+        assert_eq!(status, 404);
+        assert_eq!(body["error"], "No database at the hub database of m1.");
+        let (status, body) = query_failure(
+            1,
+            &stderr(json!({"error": "SQLite error: disk I/O error", "code": "failed"})),
+            database,
+            "m1",
+        );
+        assert_eq!((status, body["code"].as_str()), (500, Some("failed")));
+        assert_eq!(query_failure(2, b"", database, "m1").0, 400);
+        assert_eq!(query_failure(3, b"not json", database, "m1").0, 403);
+        assert_eq!(query_failure(1, b"", database, "m1").0, 500);
+    }
 
     #[cfg(debug_assertions)]
     #[test]

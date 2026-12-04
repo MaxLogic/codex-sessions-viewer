@@ -75,8 +75,10 @@ databases or print settings files that may contain credentials.
 ## Narrow, inspect, and expand
 
 1. Run `status` for the schema, owner, machine, per-harness session counts, and
-   FTS backfill metadata. If backfill is incomplete or sources are uncollected,
-   describe that coverage limit instead of treating no matches as proof.
+   full-text index readiness (`message_search_index.ready`). If the index is
+   not ready or sources are uncollected, describe that coverage limit instead of
+   treating no matches as proof. `"legacy_backfill": "not_needed"` means every
+   message is indexed even when the raw backfill counters read 0 or -1.
 2. Scope to the named project or working-directory path. Use `projects` to resolve
    an uncertain display name. `--path` includes that directory and descendants,
    not similarly named sibling folders. Add `--harness codex|claude` or

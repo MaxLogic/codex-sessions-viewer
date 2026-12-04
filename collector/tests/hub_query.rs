@@ -202,3 +202,71 @@ fn remote_query_never_forwards_to_another_hub_with_the_server_credential() {
     let search = remote(&hub, &["search", "--query", "--hub", "--limit", "2"]);
     assert_eq!(search["results"].as_array().map(Vec::len), Some(0));
 }
+
+#[test]
+fn remote_query_errors_carry_status_code_and_message_to_the_cli() {
+    let temp = TempDir::new("hub_query_errors");
+    let hub = start(&temp);
+    let snapshot = serde_json::to_value(Envelope::new(Record::SessionSnapshot(Box::new(
+        sample_snapshot("one"),
+    ))))
+    .unwrap();
+    let mut response = ureq::post(format!("{}/v1/ingest", hub.url))
+        .header("Authorization", format!("Bearer {MACHINE_TOKEN}"))
+        .send_json(json!({"protocol":1,"sequence":1,"batch_id":"first","records":[snapshot]}))
+        .unwrap();
+    let _: Value = response.body_mut().read_json().unwrap();
+    let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    for (args, status, code, message) in [
+        (
+            vec!["session", "--session", "missing-session"],
+            404,
+            "not_found",
+            "No collected session matches",
+        ),
+        (
+            vec!["search", "--query", "hello", "--limit", "999"],
+            400,
+            "usage",
+            "--limit must be between 1 and 50",
+        ),
+    ] {
+        let mut response = agent
+            .post(format!("{}/v1/query", hub.url))
+            .header("Authorization", format!("Bearer {OWNER_TOKEN}"))
+            .send_json(json!({"protocol":1,"machine":"test-machine","args":args}))
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status, "{args:?}");
+        let body: Value = response.body_mut().read_json().unwrap();
+        assert_eq!(body["code"], code, "{body}");
+        assert!(body["error"].as_str().unwrap().contains(message), "{body}");
+
+        let cli = collector()
+            .arg("query")
+            .args(&args)
+            .args(["--hub", &hub.url, "--hub-machine", "test-machine"])
+            .env("CODEX_SESSIONS_HUB_OWNER_TOKEN", OWNER_TOKEN)
+            .output()
+            .unwrap();
+        let local = collector()
+            .arg("query")
+            .args(&args)
+            .arg("--db")
+            .arg(temp.path().join("hub-data/test-machine.sqlite"))
+            .output()
+            .unwrap();
+        assert_eq!(cli.status.code(), local.status.code(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&cli.stderr);
+        let error: Value = serde_json::from_str(stderr.lines().next().unwrap()).unwrap();
+        assert_eq!(error["code"], code, "{stderr}");
+        let text = error["error"].as_str().unwrap();
+        assert!(
+            text.starts_with(&format!("hub query failed (HTTP {status}): ")),
+            "{text}"
+        );
+        assert!(text.contains(message), "{text}");
+    }
+}

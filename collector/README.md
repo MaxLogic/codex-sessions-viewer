@@ -318,7 +318,19 @@ the viewer: `status`, `projects`, `sessions`, `search`, `session`,
 `messages`, `message`, and `export`. It opens the database read-only with
 `query_only`, bounds every limit, pages with opaque `next_cursor` values that
 never repeat or skip results, and returns the JSON contract
-`codex-sessions-viewer.query` version 1 (`--format text` for people).
+`codex-sessions-viewer.query` version 2 (`--format text` for people).
+
+A statement that runs longer than 10 seconds is stopped. A failure writes
+one JSON line to stderr, `{"error", "code", "read_only", "exit_code"}`, where
+`code` is `usage` (exit 2), `refused` (exit 3), `not_found`, `timeout` or
+`failed` (exit 1). Through a hub (`--hub URL --hub-machine ID`), `/v1/query`
+answers a failure with HTTP 400, 403, 404, 504 or 500 and the same `code` and
+message, and the client waits 30 seconds, so a slow query reports the hub's
+timeout instead of a client-side one. `status` reports
+`message_search_index.ready`: `legacy_backfill` is `not_needed` when the
+database had no messages before the full-text index existed (every message is
+indexed when stored), `complete`, or `in_progress`. The raw
+`message_search_backfill` counters are kept as stored.
 
 Results carry stable references such as
 `history://<machine>/<harness>/<session>#<message_index>`; pass one back with
