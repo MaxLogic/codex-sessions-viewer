@@ -68,6 +68,18 @@ Describe 'Physical release process ownership' {
 
 Describe 'Release process shutdown' {
     BeforeEach {
+        $script:fixtureRoot = Join-Path $script:testEnvironment.Root 'shutdown-fixture'
+        $script:fixtureRelease = Join-Path $script:fixtureRoot 'release'
+        $script:fixtureReleaseOther = Join-Path $script:fixtureRoot 'release-other'
+        $script:fixtureDev = Join-Path $script:fixtureRoot 'dev'
+        $script:fixtureAnother = Join-Path $script:fixtureRoot 'another'
+        $script:fixtureDb = Join-Path $script:fixtureRoot 'db.sqlite'
+        $script:fixtureViewer = Join-Path $script:fixtureRelease 'viewer.exe'
+        $script:fixtureCollector = Join-Path $script:fixtureRelease 'collector.exe'
+        $script:fixtureNamedCollector = Join-Path $script:fixtureRelease 'codex-sessions-collector.exe'
+        $script:fixtureDevCollector = Join-Path $script:fixtureDev 'collector.exe'
+        $script:fixtureDevNamedCollector = Join-Path $script:fixtureDev 'codex-sessions-collector.exe'
+        $script:fixtureAnotherViewer = Join-Path $script:fixtureAnother 'viewer.exe'
         Mock Resolve-ReleaseFinalPath { [IO.Path]::GetFullPath($LiteralPath) }
         $script:events = [Collections.Generic.List[string]]::new()
         $script:stopper = [pscustomobject]@{ ExitCode = 0 }
@@ -79,7 +91,7 @@ Describe 'Release process shutdown' {
         Mock Start-Process { $script:events.Add('graceful'); return $script:stopper }
         Mock Stop-Process -RemoveParameterType InputObject { $script:events.Add("force $($InputObject.Id)") }
         Mock Get-Process {
-            $process = [pscustomobject]@{ Id = $Id; Path = 'F:\fixture\release\viewer.exe' }
+            $process = [pscustomobject]@{ Id = $Id; Path = $script:fixtureViewer }
             $process | Add-Member ScriptMethod WaitForExit { param($timeout) return $timeout -eq 10000 }
             return $process
         }
@@ -115,13 +127,13 @@ public static class Cxv185PipeFixture {
         $serverTask = [Cxv185PipeFixture]::Run($server)
         Mock Get-ReleaseResidentEndpoint { $script:pipeName }
         Mock Get-Process {
-            $process = [pscustomobject]@{Id=101;Path='F:\fixture\release\collector.exe';StartTime=[datetime]'2026-10-23'}
+            $process = [pscustomobject]@{Id=101;Path=$script:fixtureCollector;StartTime=[datetime]'2026-10-23'}
             $process | Add-Member ScriptMethod WaitForExit { param($timeout) return $timeout -eq 10000 }
             return $process
         }
         # These tests mock the boundary by default; this case exercises the actual pipe adapter.
         try {
-            Invoke-ReleaseResidentStop 'F:\fixture\release\collector.exe' 'F:\fixture\db.sqlite' 'F:\fixture\release'
+            Invoke-ReleaseResidentStop $script:fixtureCollector $script:fixtureDb $script:fixtureRelease
             $serverTask.Wait(3000) | Should -BeTrue
             $requests = $serverTask.Result.Split("`n") | ConvertFrom-Json
             $requests[0].op | Should -Be 'status'
@@ -132,25 +144,26 @@ public static class Cxv185PipeFixture {
         }
     }
     It 'matches only image paths inside the exact output directory' {
-        Test-ReleaseProcessPath 'F:\fixture\release\viewer.exe' 'F:\fixture\release' | Should -BeTrue
-        Test-ReleaseProcessPath 'f:\fixture\release\nested\collector.exe' 'F:\fixture\release\' | Should -BeTrue
-        Test-ReleaseProcessPath 'F:\fixture\release-other\viewer.exe' 'F:\fixture\release' | Should -BeFalse
-        Test-ReleaseProcessPath $null 'F:\fixture\release' | Should -BeFalse
+        $nestedLower = (Join-Path (Join-Path $script:fixtureRelease 'nested') 'collector.exe').ToLowerInvariant()
+        Test-ReleaseProcessPath $script:fixtureViewer $script:fixtureRelease | Should -BeTrue
+        Test-ReleaseProcessPath $nestedLower ($script:fixtureRelease.ToUpperInvariant() + '\') | Should -BeTrue
+        Test-ReleaseProcessPath (Join-Path $script:fixtureReleaseOther 'viewer.exe') $script:fixtureRelease | Should -BeFalse
+        Test-ReleaseProcessPath $null $script:fixtureRelease | Should -BeFalse
     }
     It 'does not shut down another deployment when a target one-shot shares the database' {
         Mock Get-CimInstance { @(
-          [pscustomobject]@{ ProcessId=101; ExecutablePath='F:\fixture\release\codex-sessions-collector.exe' },
-          [pscustomobject]@{ ProcessId=202; ExecutablePath='F:\dev\codex-sessions-collector.exe' }) }
+          [pscustomobject]@{ ProcessId=101; ExecutablePath=$script:fixtureNamedCollector },
+          [pscustomobject]@{ ProcessId=202; ExecutablePath=$script:fixtureDevNamedCollector }) }
         Mock Get-ReleaseResidentEndpoint { 'fixture-pipe' }
         Mock Open-ReleaseResidentConnection { [pscustomobject]@{} }
         Mock Send-ReleaseResidentRequest { [pscustomobject]@{v=1;id='build-status';event='status';pid=202} }
         Mock Get-Process {
-          $path = if ($Id -eq 202) { 'F:\dev\codex-sessions-collector.exe' } else { 'F:\fixture\release\viewer.exe' }
+          $path = if ($Id -eq 202) { $script:fixtureDevNamedCollector } else { $script:fixtureViewer }
           $process=[pscustomobject]@{Id=$Id;Path=$path;StartTime=[datetime]'2026-10-23'}
           $process | Add-Member ScriptMethod WaitForExit { param($timeout) return $timeout -eq 10000 }
           return $process
         }
-        Stop-ReleaseProcess 'F:\fixture\release'
+        Stop-ReleaseProcess $script:fixtureRelease
         Should -Invoke Start-Process -Times 0
         Should -Invoke Send-ReleaseResidentRequest -Times 0 -ParameterFilter {$Operation -eq 'shutdown'}
         Should -Invoke Get-Process -Times 1 -ParameterFilter {$Id -eq 202}
@@ -166,11 +179,11 @@ public static class Cxv185PipeFixture {
             return [pscustomobject]@{v=1;id='build-shutdown';event='stopping'}
         }
         Mock Get-Process {
-            $process=[pscustomobject]@{Id=101;Path='F:\fixture\release\collector.exe';StartTime=[datetime]'2026-10-23'}
+            $process=[pscustomobject]@{Id=101;Path=$script:fixtureCollector;StartTime=[datetime]'2026-10-23'}
             $process | Add-Member ScriptMethod WaitForExit { param($timeout) $script:events.Add("wait $timeout"); return $true }
             return $process
         }
-        Invoke-ReleaseResidentStop 'F:\fixture\release\codex-sessions-collector.exe' 'F:\fixture\db.sqlite' 'F:\fixture\release'
+        Invoke-ReleaseResidentStop $script:fixtureNamedCollector $script:fixtureDb $script:fixtureRelease
         Should -Invoke Get-Process -Times 2 -ParameterFilter {$Id -eq 101}
         Should -Invoke Send-ReleaseResidentRequest -Times 1 -ParameterFilter {$Operation -eq 'shutdown' -and [object]::ReferenceEquals($Connection,$script:connection)}
         $script:events | Should -Contain 'wait 10000'
@@ -182,16 +195,16 @@ public static class Cxv185PipeFixture {
         $script:checks=0
         Mock Get-Process {
             $script:checks++
-            [pscustomobject]@{Id=101;Path=$(if($script:checks -eq 1){'F:\fixture\release\collector.exe'}else{'F:\dev\collector.exe'});StartTime=[datetime]'2026-10-23'}
+            [pscustomobject]@{Id=101;Path=$(if($script:checks -eq 1){$script:fixtureCollector}else{$script:fixtureDevCollector});StartTime=[datetime]'2026-10-23'}
         }
-        Invoke-ReleaseResidentStop 'F:\fixture\release\collector.exe' 'F:\fixture\db.sqlite' 'F:\fixture\release'
+        Invoke-ReleaseResidentStop $script:fixtureCollector $script:fixtureDb $script:fixtureRelease
         Should -Invoke Get-Process -Times 2 -ParameterFilter {$Id -eq 101}
         Should -Invoke Send-ReleaseResidentRequest -Times 0 -ParameterFilter {$Operation -eq 'shutdown'}
     }
     It 'rechecks the process image before force-stopping a reused PID' {
-        Mock Get-CimInstance { @([pscustomobject]@{ProcessId=101;ExecutablePath='F:\fixture\release\viewer.exe'}) }
-        Mock Get-Process { [pscustomobject]@{Id=101;Path='F:\another\viewer.exe'} }
-        Stop-ReleaseProcess 'F:\fixture\release'
+        Mock Get-CimInstance { @([pscustomobject]@{ProcessId=101;ExecutablePath=$script:fixtureViewer}) }
+        Mock Get-Process { [pscustomobject]@{Id=101;Path=$script:fixtureAnotherViewer} }
+        Stop-ReleaseProcess $script:fixtureRelease
         Should -Invoke Get-Process -Times 1 -ParameterFilter {$Id -eq 101}
         Should -Invoke Stop-Process -Times 0
     }
