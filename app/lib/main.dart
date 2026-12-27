@@ -33,8 +33,7 @@ Future<void> main(List<String> arguments) async {
           : runScanMemoryBenchmark(request)),
     );
   }
-  final binding = WidgetsFlutterBinding.ensureInitialized();
-  installWindowsSemanticsSync(binding);
+  initializeViewerBinding();
   final databaseFile = defaultDatabaseFile();
   final instanceLock = AppInstanceLock(
     File('${databaseFile.path}.instance.lock'),

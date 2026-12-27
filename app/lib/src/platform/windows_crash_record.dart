@@ -8,9 +8,11 @@ import 'package:sentry/sentry.dart';
 
 import 'app_locations.dart';
 
-/// Consume at most one fixed-size signature per launch. Windows still handles
+typedef PendingCrash = ({SentryEvent event, File file});
+
+/// Keep one fixed-size signature until delivery. Windows still handles
 /// the exception normally and any Windows Error Reporting dump stays local.
-SentryEvent? installNativeCrashRecorder(Directory directory) {
+PendingCrash? installNativeCrashRecorder(Directory directory) {
   if (AppLocations.currentPlatform != AppHostPlatform.windows) return null;
   final file = File(p.join(directory.path, 'viewer-crash.pending'));
   SentryEvent? event;
@@ -18,7 +20,7 @@ SentryEvent? installNativeCrashRecorder(Directory directory) {
     if (file.lengthSync() == 28) {
       event = windowsCrashEvent(file.readAsBytesSync());
     }
-    file.deleteSync();
+    if (event == null) file.deleteSync();
   }
   final install = DynamicLibrary.executable()
       .lookupFunction<
@@ -26,7 +28,7 @@ SentryEvent? installNativeCrashRecorder(Directory directory) {
         void Function(Pointer<Utf16>)
       >('InstallViewerCrashRecorder');
   using((arena) => install(file.path.toNativeUtf16(allocator: arena)));
-  return event;
+  return event == null ? null : (event: event, file: file);
 }
 
 /// Decode only the versioned fields written by runner/crash_record.cpp.

@@ -24,13 +24,16 @@ void main() {
 
   test('Dart events contain only the category and viewer source locations', () {
     final captured = <SentryEvent>[];
-    final reporter = CrashReporter((event) async => captured.add(event));
+    final reporter = CrashReporter((event) async {
+      captured.add(event);
+      return event.eventId;
+    });
     reporter.report(
       const FileSystemException('private prompt', 'private folder'),
       StackTrace.fromString(
         '#0      Viewer.load (package:codex_sessions_viewer/src/config/app_settings.dart:12:8)\n'
         '#1      load (file:///private/session.json:1:1)\n'
-        '#2      main (package:codex_sessions_viewer/main.dart:42:4)\n'
+        '#2      Ext|[] (package:codex_sessions_viewer/main.dart:42)\n'
         'private token\n',
       ),
       framework: false,
@@ -39,6 +42,7 @@ void main() {
     final exception = event.exceptions!.single;
     expect(exception.type, 'FileSystemException');
     expect(exception.stackTrace!.frames.map((frame) => frame.lineNo), [42, 12]);
+    expect(exception.stackTrace!.frames.map((frame) => frame.colNo), [null, 8]);
     expect(jsonEncode(event.toJson()), isNot(contains('private')));
     expect(event.throwable, isNull);
     expect(event.user, isNull);
@@ -60,6 +64,20 @@ void main() {
       expect(count, 10);
     },
   );
+
+  test('native report survives offline startup until acknowledged', () async {
+    final dir = Directory.systemTemp.createTempSync('pending-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final file = File.fromUri(dir.uri.resolve('pending'))
+      ..writeAsStringSync('signature');
+    final pending = (event: SentryEvent(), file: file);
+    await CrashReporter(
+      (_) async => const SentryId.empty(),
+    ).sendPending(pending);
+    expect(file.existsSync(), isTrue);
+    await CrashReporter((event) async => event.eventId).sendPending(pending);
+    expect(file.existsSync(), isFalse);
+  });
 
   test('decode Windows crash signature and reject corrupt records', () {
     final bytes = ByteData(28)

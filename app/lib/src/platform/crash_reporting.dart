@@ -37,7 +37,7 @@ void installCrashReporting(Directory directory) {
       return platformHandler?.call(error, stack) ?? false;
     };
     final pending = installNativeCrashRecorder(directory);
-    if (pending != null) unawaited(reporter.send(pending));
+    if (pending != null) unawaited(reporter.sendPending(pending));
   } on Object {
     // Invalid settings or an unavailable native recorder cannot block startup.
   }
@@ -50,7 +50,7 @@ bool isSentryDsn(String value) => RegExp(
 class CrashReporter {
   CrashReporter(this._capture);
 
-  final Future<void> Function(SentryEvent) _capture;
+  final Future<SentryId> Function(SentryEvent) _capture;
   int _remaining = 10;
 
   void report(Object error, StackTrace? stack, {required bool framework}) {
@@ -69,8 +69,12 @@ class CrashReporter {
       };
       final frames = _viewerFrames(stack);
       unawaited(
-        send(
+        _send(
           SentryEvent(
+            release: const String.fromEnvironment(
+              'VIEWER_RELEASE',
+              defaultValue: 'codex-sessions-viewer@1.0.0+1',
+            ),
             level: SentryLevel.error,
             exceptions: [
               SentryException(
@@ -93,9 +97,12 @@ class CrashReporter {
     }
   }
 
-  Future<void> send(SentryEvent event) async {
+  Future<void> sendPending(PendingCrash pending) =>
+      _send(pending.event, delivered: pending.file.deleteSync);
+
+  Future<void> _send(SentryEvent event, {void Function()? delivered}) async {
     try {
-      await _capture(event);
+      if (await _capture(event) != const SentryId.empty()) delivered?.call();
     } on Object {
       // Reporting is best effort. Never report a transport error recursively.
     }
@@ -103,7 +110,7 @@ class CrashReporter {
 }
 
 final _frame = RegExp(
-  r'^#\d+\s+[\w.$<> ]+ \(package:codex_sessions_viewer/([a-z0-9_/]+\.dart):(\d{1,8}):(\d{1,8})\)$',
+  r'^#\d+[ \t]+[^\r\n]* \(package:codex_sessions_viewer/([a-z0-9_/]+\.dart):(\d{1,8})(?::(\d{1,8}))?\)$',
   multiLine: true,
 );
 
@@ -116,7 +123,7 @@ List<SentryStackFrame> _viewerFrames(StackTrace? stack) {
         (match) => SentryStackFrame(
           fileName: match[1],
           lineNo: int.parse(match[2]!),
-          colNo: int.parse(match[3]!),
+          colNo: int.tryParse(match[3] ?? ''),
           inApp: true,
         ),
       )

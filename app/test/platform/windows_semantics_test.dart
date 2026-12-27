@@ -1,65 +1,72 @@
 @TestOn('windows')
 library;
 
+import 'dart:ui' as ui;
+
 import 'package:codex_sessions_viewer/src/platform/windows_semantics.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+class _Binding extends AutomatedTestWidgetsFlutterBinding
+    with WindowsSemanticsRoot {
+  final guarded = <bool>[];
+  @override
+  ui.SemanticsUpdateBuilder createSemanticsUpdateBuilder() {
+    final builder = super.createSemanticsUpdateBuilder();
+    guarded.add(builder is InitialTreeBuilder);
+    return builder;
+  }
+}
+
 void main() {
+  final binding = _Binding();
   testWidgets(
-    'a late Windows accessibility request resends the whole tree once',
+    'a child cannot become the first native root, then normal deltas pass',
     (tester) async {
       final dispatcher = tester.platformDispatcher;
-      final previous = dispatcher.onSemanticsEnabledChanged;
       dispatcher.semanticsEnabledTestValue = false;
       try {
-        installWindowsSemanticsSync(tester.binding);
-        Widget tree(String label) => Directionality(
+        Widget tree(String text) => Directionality(
           textDirection: TextDirection.ltr,
           child: Semantics(
             container: true,
-            explicitChildNodes: true,
-            label: 'parent',
-            child: Semantics(
-              container: true,
-              label: label,
-              child: const SizedBox.expand(),
-            ),
+            label: text,
+            child: const SizedBox.expand(),
           ),
         );
-        await tester.pumpWidget(tree('child'));
-        final root = tester
-            .binding
+        await tester.pumpWidget(tree('first'));
+        expect(binding.renderViews.single.owner!.semanticsOwner, isNull);
+        dispatcher.semanticsEnabledTestValue = true;
+        // Recreate a partial first update before the actual tree is flushed.
+        final orphanOwner = SemanticsOwner(
+          onSemanticsUpdate: (update) => update.dispose(),
+        );
+        final child = SemanticsNode()..rect = const Rect.fromLTWH(0, 0, 20, 20);
+        child.attach(orphanOwner);
+        orphanOwner.sendSemanticsUpdate();
+        orphanOwner.dispose();
+        expect(binding.guarded, [true]);
+        await tester.pump();
+        expect(binding.guarded, [true, true]);
+        final root = binding
             .renderViews
             .single
             .owner!
             .semanticsOwner!
             .rootSemanticsNode!;
-        final child = tester.getSemantics(find.bySemanticsLabel('child'));
-        final parent = child.parent!;
-        final bounds = [root.rect, parent.rect, child.rect];
         expect(root.id, 0);
-        expect(child.id, isNonZero);
-        expect(root.debugIsDirty, isFalse);
-        dispatcher.semanticsEnabledTestValue = true;
-        expect(tester.binding.hasScheduledFrame, isTrue);
-        for (final node in [root, parent, child]) {
-          expect(node.debugIsDirty, isTrue);
-        }
-        expect([root.rect, parent.rect, child.rect], bounds);
-        await tester.pumpWidget(tree('changed'));
-        expect(root.debugIsDirty, isFalse);
-        expect(
-          tester.getSemantics(find.bySemanticsLabel('changed')).id,
-          child.id,
-        );
-        expect(child.parent, same(parent));
-        expect(child.debugIsDirty, isFalse);
+        final id = tester.getSemantics(find.bySemanticsLabel('first')).id;
+        await tester.pumpWidget(tree('updated'));
+        final updated = tester.getSemantics(find.bySemanticsLabel('updated'));
+        expect(updated.id, id);
+        expect(updated.label, 'updated');
+        expect(binding.guarded, [true, true, false]);
       } finally {
-        dispatcher.onSemanticsEnabledChanged = previous;
         dispatcher.semanticsEnabledTestValue = false;
         dispatcher.clearSemanticsEnabledTestValue();
       }
     },
+    semanticsEnabled: false,
   );
 }
