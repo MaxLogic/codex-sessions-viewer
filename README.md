@@ -146,6 +146,18 @@ makes these network requests:
   that hub, and the viewer shares price history with it. The machine token is
   read only from the `CODEX_SESSIONS_HUB_MACHINE_TOKEN` environment variable,
   never from `settings.toml`. See [hub setup](docs/hub-setup.md).
+- Release builds can send crash reports to Sentry. Reporting is off by default.
+  To enable it, place the project's public HTTPS Sentry.io DSN in a plain text
+  file named `sentry.dsn` beside the viewer database (on Windows, normally
+  `%APPDATA%\CodexSessionViewer`). Never put a personal API token there.
+  Remove the file and restart the viewer to disable reporting.
+  Dart and Flutter reports contain an error category and viewer source locations
+  when available. Windows also saves one 28-byte native crash signature in
+  `viewer-crash.pending` for submission on the next enabled launch. It contains
+  the time, exception code, module category, image timestamp and relative offset.
+  Delete the pending file while the viewer is closed to discard it. Delivery is
+  best effort. Reports omit exception messages, session text, local paths,
+  screenshots, logs and memory dumps.
 
 Evals export and Context Search run locally. There are no external embeddings
 and no cloud sync.

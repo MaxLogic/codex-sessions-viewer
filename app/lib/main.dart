@@ -12,6 +12,8 @@ import 'src/app/codex_sessions_viewer_app.dart';
 import 'src/config/app_settings.dart';
 import 'src/platform/application_working_directory.dart';
 import 'src/platform/app_instance_lock.dart';
+import 'src/platform/crash_reporting.dart';
+import 'src/platform/windows_semantics.dart';
 import 'src/window/window_state.dart';
 import 'src/platform/startup_registration.dart';
 import 'src/platform/wsl_default_distro_detector.dart';
@@ -31,7 +33,8 @@ Future<void> main(List<String> arguments) async {
           : runScanMemoryBenchmark(request)),
     );
   }
-  WidgetsFlutterBinding.ensureInitialized();
+  final binding = WidgetsFlutterBinding.ensureInitialized();
+  installWindowsSemanticsSync(binding);
   final databaseFile = defaultDatabaseFile();
   final instanceLock = AppInstanceLock(
     File('${databaseFile.path}.instance.lock'),
@@ -40,6 +43,7 @@ Future<void> main(List<String> arguments) async {
     exit(0);
   }
   _processLifetimeInstanceLocks.add(instanceLock);
+  installCrashReporting(databaseFile.parent);
   // The window store never creates settings.toml; the settings startup after
   // the first frame does, and fills the WSL defaults then.
   final windowStateController = AppWindowStateController(
