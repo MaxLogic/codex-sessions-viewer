@@ -521,7 +521,9 @@ fn rollback(applied: &AppliedChange<'_>) -> Result<Option<PathBuf>, String> {
             use windows_sys::Win32::Storage::FileSystem::{
                 FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
             };
-            let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+            let info = FILE_DISPOSITION_INFO {
+                DeleteFile: true as _,
+            };
             // SAFETY: current owns a DELETE-capable handle, and info has the
             // exact size and layout required by FileDispositionInfo.
             if unsafe {

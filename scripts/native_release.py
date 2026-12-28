@@ -206,6 +206,10 @@ class Runner:
             output.seek(max(0, log.stat().st_size - 2 * 1024 * 1024))
             text = output.read().decode("utf-8", errors="replace")
         print(f"<== {name}: exit {code} ({record['duration_seconds']}s)", flush=True)
+        if code and not sensitive:
+            # Keep tool output from being interpreted as GitHub Actions commands.
+            for line in text.splitlines()[-60:]:
+                print("| " + line.replace("##[", "# #["))
         return code, text
 
 
