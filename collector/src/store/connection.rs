@@ -247,7 +247,10 @@ mod tests {
         let rusqlite::Error::SqliteFailure(code, _) = error else {
             panic!("expected SQLite CHECK constraint");
         };
-        assert_eq!(code.extended_code, rusqlite::ffi::SQLITE_CONSTRAINT_CHECK);
+        assert_eq!(
+            code,
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK)
+        );
         assert!(!conn.is_autocommit(), "the transaction must remain open");
         assert_eq!(
             conn.query_row("select count(*) from payload where flag<>0", [], |r| r
