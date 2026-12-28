@@ -1,4 +1,6 @@
 """Focused native packaging fixtures; never invoke Flutter, Cargo or real signing."""
+from contextlib import redirect_stdout
+import io
 import json
 import os
 import platform
@@ -353,9 +355,28 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(record["input_identity"], "fixture-hash")
         self.assertTrue((self.root / "logs/native-error.log").is_file())
 
+    def test_only_failed_steps_print_a_bounded_log_tail(self):
+        runner = release.Runner(self.root / "logs", "fixture", deadline=10)
+        console = io.StringIO()
+        with redirect_stdout(console):
+            runner("success", [sys.executable, "-c", "print('quiet')"], self.root)
+            code, output = runner("failure", [sys.executable, "-c",
+                "import sys; print(*range(65), sep='\\n', file=sys.stderr); sys.exit(7)"], self.root)
+        self.assertEqual(code, 7)
+        self.assertEqual(output.splitlines(), list(map(str, range(65))))
+        self.assertEqual((self.root / "logs/failure.log").read_text().splitlines(), output.splitlines())
+        self.assertNotIn("quiet", console.getvalue())
+        tail = [line for line in console.getvalue().splitlines() if line.startswith("| ")]
+        self.assertEqual(tail, [f"| {i}" for i in range(5, 65)])
+
     def test_sensitive_arguments_and_tool_output_are_not_logged(self):
         runner = release.Runner(self.root / "logs", "fixture", deadline=10)
         runner("sign", [sys.executable, "-c", "print('fixture-private-identity')"], self.root, sensitive=True)
+        with redirect_stdout(io.StringIO()) as console:
+            runner("failed-sign", [sys.executable, "-c", "print('fixture-private-identity'); exit(1)"],
+                   self.root, sensitive=True)
+        self.assertNotIn("fixture-private-identity", console.getvalue())
+        self.assertNotIn("| ", console.getvalue())
         self.assertNotIn("fixture-private-identity", "".join(x.read_text() for x in (self.root / "logs").iterdir()))
 
     @unittest.skipIf(os.name == "nt", "real POSIX executable shim")
