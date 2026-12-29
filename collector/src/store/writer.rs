@@ -898,26 +898,25 @@ fn apply_snapshots(
                 && let Some(parent) = snapshot.session.parent_thread_id.as_deref()
             {
                 let parent_id = session_row_id("claude", Some(parent), &snapshot.source.path);
-                let changed = conn
+                let path: Option<String> = conn
                     .prepare_cached(
-                        "update sessions set launch_marker = null
-                     where id = ? and source_type = ? and source_file_path = ?
-                     and launch_marker is not null",
+                        "select source_file_path from sessions
+                         where id = ? and source_type = ? and launch_marker is not null",
                     )?
-                    .execute(params![
-                        parent_id,
-                        snapshot.source.environment,
-                        snapshot.source.path
-                    ])?;
-                if changed > 0 && hub_client::queue_enabled(conn)? {
-                    hub_client::enqueue_session(
-                        conn,
-                        &parent_id,
-                        "claude",
-                        &snapshot.source.path,
-                        &now,
-                        false,
+                    .query_row(params![parent_id, snapshot.source.environment], |row| {
+                        row.get(0)
+                    })
+                    .optional()?;
+                if let Some(path) = path.filter(|path| same_source_path(path, &snapshot)) {
+                    conn.execute(
+                        "update sessions set launch_marker = null where id = ?",
+                        [&parent_id],
                     )?;
+                    if hub_client::queue_enabled(conn)? {
+                        hub_client::enqueue_session(
+                            conn, &parent_id, "claude", &path, &now, false,
+                        )?;
+                    }
                 }
             }
             let resolver = snapshot_resolver(&snapshot);
@@ -1130,14 +1129,15 @@ fn candidate_should_replace(
 }
 
 fn same_source_file(existing: &Evidence, snapshot: &SessionSnapshot) -> bool {
-    let snapshot_type = source_type(snapshot);
-    if existing.source_type != snapshot_type {
-        return false;
-    }
-    if physical_paths_are_case_sensitive(snapshot_type) {
-        existing.source_path == snapshot.source.path
+    existing.source_type == source_type(snapshot)
+        && same_source_path(&existing.source_path, snapshot)
+}
+
+fn same_source_path(path: &str, snapshot: &SessionSnapshot) -> bool {
+    if physical_paths_are_case_sensitive(source_type(snapshot)) {
+        path == snapshot.source.path
     } else {
-        to_lower(&existing.source_path) == to_lower(&snapshot.source.path)
+        to_lower(path) == to_lower(&snapshot.source.path)
     }
 }
 

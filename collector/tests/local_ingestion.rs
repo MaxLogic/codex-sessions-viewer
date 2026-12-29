@@ -4120,6 +4120,14 @@ fn launch_provenance_claude_distinguishes_cli_sdk_and_missing() {
             )
             .unwrap();
         assert_eq!(marker.as_deref(), entrypoint);
+        assert_eq!(
+            provenance_rows(&conn)[0].2.as_deref(),
+            Some(match entrypoint {
+                Some("cli") => "typed",
+                Some("sdk-ts" | "t3-code") => "automated",
+                _ => "unknown",
+            })
+        );
     }
 }
 
@@ -4167,6 +4175,14 @@ fn launch_provenance_codex_distinguishes_tui_exec_and_missing_turns() {
             )
             .unwrap();
         assert_eq!(session, (source.to_owned(), originator.to_owned()));
+        assert_eq!(
+            provenance_rows(&conn)[0].2.as_deref(),
+            Some(if source == "cli" {
+                "unknown"
+            } else {
+                "automated"
+            })
+        );
         let mut query = conn
             .prepare(
                 "select m.turn_trigger from messages m join sessions s on m.session_id=s.id
@@ -4416,6 +4432,36 @@ fn submission_provenance_keeps_same_text_in_separate_turns() {
 }
 
 #[test]
+fn submission_provenance_legacy_context_does_not_duplicate_a_user_echo() {
+    let temp = TempDir::new("legacy-echo");
+    let home = support::codex_home(&temp, &[]);
+    let db = viewer_database(&temp);
+    synthetic_rollout(
+        &support::day_folder(&home).join("rollout-legacy.jsonl"),
+        false,
+        &[
+            json!({"type":"session_meta","payload":{"id":"legacy","source":{"internal":"tool"}}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Same input"}}),
+            json!({"type":"turn_context","payload":{"model":"model-a"}}),
+            codex_input("Same input", "user.text"),
+        ],
+    );
+    assert!(support::scan(&db, &home, &[]).status.success());
+    let conn = open(&db);
+    assert_eq!(
+        count(
+            &conn,
+            "select count(*) from sessions where launch_marker='internal'"
+        ),
+        1
+    );
+    assert_eq!(
+        provenance_rows(&conn),
+        [(Some("user.text".into()), None, Some("unknown".into()))]
+    );
+}
+
+#[test]
 fn submission_provenance_uses_base_snapshot_replacement_for_schema34_replay() {
     use codex_sessions_collector::hub_snapshot::{self, Children};
     let temp = TempDir::new("old-wire-local");
@@ -4460,6 +4506,29 @@ fn submission_provenance_uses_base_snapshot_replacement_for_schema34_replay() {
     assert_eq!(
         provenance_rows(&conn),
         [(None, None, Some("unknown".into()))]
+    );
+    assert!(support::scan(&db, &home, &["--force"]).status.success());
+    assert_eq!(
+        count(
+            &conn,
+            "select count(*) from sessions where launch_marker='cli' and launch_originator='codex-tui'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "select count(*) from messages where provenance_producer='local_parser'"
+        ),
+        1
+    );
+    assert_eq!(
+        provenance_rows(&conn),
+        [(
+            Some("user.text".into()),
+            Some("user".into()),
+            Some("unknown".into())
+        )]
     );
 }
 
@@ -4873,11 +4942,18 @@ fn submission_provenance_sidechain_applies_to_the_whole_transcript() {
     for order in ["before", "after", "append"] {
         let temp = TempDir::new("sidechain");
         let path = temp.path().join("mixed.jsonl");
-        let store = Store::open(&temp.path().join("store.sqlite"), OwnerMode::Standalone).unwrap();
-        let ingest = || {
+        let db = temp.path().join("store.sqlite");
+        let store = Store::open(&db, OwnerMode::Standalone).unwrap();
+        codex_sessions_collector::hub_client::enable_for_collection(
+            &db,
+            OwnerMode::Standalone,
+            "http://127.0.0.1:9",
+        )
+        .unwrap();
+        let ingest = |path: &Path| {
             collect_file(
                 &store,
-                &path,
+                path,
                 SourceType::native(),
                 &PathMapper::new(""),
                 &ClaudeOptions::default(),
@@ -4902,8 +4978,14 @@ fn submission_provenance_sidechain_applies_to_the_whole_transcript() {
                         json!({"type":"summary","padding":"x".repeat(1_100_000)}),
                     ],
                 );
-                ingest();
+                let first = if cfg!(windows) {
+                    path.with_file_name("MIXED.jsonl")
+                } else {
+                    path.clone()
+                };
+                ingest(&first);
                 assert_eq!(typed(), 1);
+                assert_eq!(store.conn.execute("delete from collector_upload_outbox where record_key='session:claude:session:mixed-sidechain'", []).unwrap(), 1);
                 assert_eq!(
                     count(
                         &store.conn,
@@ -4914,8 +4996,17 @@ fn submission_provenance_sidechain_applies_to_the_whole_transcript() {
                 synthetic_rollout(&path, true, std::slice::from_ref(&agent));
             }
         }
-        ingest();
+        ingest(&path);
         assert_eq!(typed(), 0, "{order}");
+        if order == "append" {
+            assert_eq!(
+                count(
+                    &store.conn,
+                    "select count(*) from collector_upload_outbox where record_key='session:claude:session:mixed-sidechain'"
+                ),
+                1
+            );
+        }
         assert_eq!(
             count(
                 &store.conn,
@@ -5001,8 +5092,12 @@ fn submission_provenance_local_parser_witness_is_not_transferred_by_replay() {
     use codex_sessions_collector::store::{OwnerMode, Store};
 
     let temp = TempDir::new("claude-local-source");
-    let store = Store::open(&viewer_database(&temp), OwnerMode::Viewer).unwrap();
-    let file = temp.path().join("local.jsonl");
+    let db = viewer_database(&temp);
+    let store = Store::open(&db, OwnerMode::Viewer).unwrap();
+    let projects = temp.path().join("projects");
+    let project = projects.join("fixture");
+    std::fs::create_dir_all(&project).unwrap();
+    let file = project.join("local.jsonl");
     let native = json!({"type":"user","sessionId":"local-source","entrypoint":"cli",
         "message":{"role":"user","content":"Synthetic prompt"}});
     synthetic_rollout(&file, false, std::slice::from_ref(&native));
@@ -5053,6 +5148,29 @@ fn submission_provenance_local_parser_witness_is_not_transferred_by_replay() {
         0
     );
     assert_eq!(typed(), 0);
+
+    // Historical rows have neither launch metadata nor a producer stamp.
+    support::strip_submission_provenance(&mut wire);
+    store
+        .apply(vec![contract::parse_line(&wire.to_string()).unwrap()])
+        .unwrap();
+    assert_eq!(
+        count(
+            &store.conn,
+            "select count(*) from sessions where launch_marker is null"
+        ),
+        1
+    );
+    assert_eq!(typed(), 0);
+    let output = collector()
+        .args(["claude", "scan", "--force", "--no-wsl-projects", "--db"])
+        .arg(&db)
+        .arg("--claude-root")
+        .arg(&projects)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(typed(), 1);
 
     // A new parse can establish a local witness again.
     synthetic_rollout(&file, true, &[native]);

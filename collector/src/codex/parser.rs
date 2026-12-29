@@ -1891,9 +1891,10 @@ impl JsonlState {
             if self.inherited(record) {
                 return;
             }
-            if self.active_turn_id.is_none()
-                || self.active_turn_id.as_deref() != string(payload, "turn_id")
-                    && string(payload, "turn_id").is_some()
+            // Legacy contexts without a turn ID can appear between a
+            // user_message echo and its response_item.
+            if let Some(id) = string(payload, "turn_id")
+                && self.active_turn_id.as_deref() != Some(id)
             {
                 self.end_submission_window();
             }
