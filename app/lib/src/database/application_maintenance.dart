@@ -260,6 +260,7 @@ class ApplicationMaintenance extends ChangeNotifier {
     String message, {
     DateTime? started,
     DatabaseMaintenanceState state = DatabaseMaintenanceState.running,
+    bool postponed = false,
   }) {
     progress = DatabaseMaintenanceProgress(
       state: state,
@@ -277,6 +278,7 @@ class ApplicationMaintenance extends ChangeNotifier {
       estimatedRemaining: null,
       walBytes: 0,
       errorMessage: state == DatabaseMaintenanceState.failed ? message : null,
+      postponed: postponed,
     );
     if (!_disposed) notifyListeners();
   }
@@ -344,6 +346,8 @@ class ApplicationMaintenance extends ChangeNotifier {
           phase,
           _maintenanceFailureText(result.errorMessage, phase),
           state: DatabaseMaintenanceState.failed,
+          postponed:
+              result.errorMessage == CollectorPauseUnavailableException.message,
         );
       }
       return result;

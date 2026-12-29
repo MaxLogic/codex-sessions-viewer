@@ -845,6 +845,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Widget _maintenanceProgress(DatabaseMaintenanceProgress progress) {
+    if (progress.postponed && progress.errorMessage != null) {
+      return _Section(
+        title: 'Database maintenance postponed',
+        children: [
+          Semantics(
+            key: const Key('settings-maintenance-announcement'),
+            container: true,
+            liveRegion: true,
+            child: Text(progress.errorMessage!),
+          ),
+        ],
+      );
+    }
     final running = progress.state == DatabaseMaintenanceState.running;
     final motion = CodexMotionPolicy.fromContext(
       context,

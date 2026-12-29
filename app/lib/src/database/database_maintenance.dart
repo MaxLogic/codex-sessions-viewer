@@ -31,6 +31,7 @@ final class DatabaseMaintenanceProgress {
     required this.estimatedRemaining,
     required this.walBytes,
     this.errorMessage,
+    this.postponed = false,
   });
 
   final DatabaseMaintenanceState state;
@@ -44,6 +45,8 @@ final class DatabaseMaintenanceProgress {
   final Duration? estimatedRemaining;
   final int walBytes;
   final String? errorMessage;
+  // The attempt failed before work began. Scheduling still treats it as a failure.
+  final bool postponed;
 
   double? get fraction {
     final total = totalUnits;
