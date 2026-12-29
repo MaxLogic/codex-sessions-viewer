@@ -1032,10 +1032,10 @@ class _CodexSessionsViewerAppState extends State<CodexSessionsViewerApp> {
         _openProjects(request.row.project);
         return;
       case SessionRowAction.openPath:
-        if (!request.row.resumeSession.sourceType.canLaunchOn(
+        if (!request.row.resumeSession.sourceType.isLocalTo(
           AppLocations.currentPlatform,
         )) {
-          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          _scaffoldMessengerKey.currentState?.showSnackBar(
             const SnackBar(
               content: Text('This folder belongs to a different platform.'),
             ),
@@ -1046,7 +1046,7 @@ class _CodexSessionsViewerAppState extends State<CodexSessionsViewerApp> {
           await _openPath(payload ?? request.row.sourcePathForDisplay);
         } on Object {
           if (mounted) {
-            ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            _scaffoldMessengerKey.currentState?.showSnackBar(
               const SnackBar(
                 content: Text('Could not open the session folder.'),
               ),

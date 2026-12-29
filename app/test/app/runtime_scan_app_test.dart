@@ -1,3 +1,4 @@
+import 'package:codex_sessions_viewer/src/platform/app_locations.dart';
 import '../support/fixture_settings.dart';
 import 'package:codex_sessions_viewer/src/ui/widgets/collector_status.dart';
 import '../support/collector_fixture.dart';
@@ -3904,6 +3905,55 @@ void main() {
     expect(find.text('Loaded from runtime scan'), findsOneWidget);
   });
 
+  testWidgets(
+    'folder action explains a copied session and a failed local open',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1800, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        CodexSessionsViewerApp(
+          settingsStartup: Future.value(AppSettings.defaults()),
+          deferInitialSessionLoad: (_) {},
+        ),
+      );
+      await tester.pumpAndSettle();
+      final screen = tester.widget<SessionsScreen>(find.byType(SessionsScreen));
+      final host = SessionRowPlatform.values.byName(
+        AppLocations.currentPlatform.name,
+      );
+      for (final foreign in [true, false]) {
+        final row = _resumableRow(
+          'folder-row',
+          platform: foreign
+              ? (host == SessionRowPlatform.windows
+                    ? SessionRowPlatform.linux
+                    : SessionRowPlatform.windows)
+              : host,
+        );
+        await tester.runAsync(() async {
+          await screen.onSessionAction!(
+            SessionActionRequest(
+              row: row,
+              action: SessionRowAction.openPath,
+              payload: 'bad\u0000path',
+            ),
+          );
+        });
+        await tester.pumpAndSettle();
+        expect(
+          find.text(
+            foreign
+                ? 'This folder belongs to a different platform.'
+                : 'Could not open the session folder.',
+          ),
+          findsOneWidget,
+        );
+        await tester.pump(const Duration(seconds: 6));
+        await tester.pumpAndSettle();
+      }
+    },
+  );
+
   testWidgets('app shell launches terminal from structured arguments', (
     tester,
   ) async {
@@ -6309,13 +6359,16 @@ SessionRowViewModel _row(String title, SessionRowPlatform platform) {
   );
 }
 
-SessionRowViewModel _resumableRow(String title) {
+SessionRowViewModel _resumableRow(
+  String title, {
+  SessionRowPlatform platform = SessionRowPlatform.windows,
+}) {
   return SessionRowViewModel(
     id: title,
     sessionId: title,
     startedAtUtc: DateTime.utc(2026, 6, 14, 10),
     lastMessageAtUtc: DateTime.utc(2026, 6, 14, 11),
-    platform: SessionRowPlatform.windows,
+    platform: platform,
     project: 'Codex Viewer',
     path: r'F:\projects\MaxLogic\codex-sessions-viewer',
     workingDirectory: r'F:\projects\MaxLogic\codex-sessions-viewer',

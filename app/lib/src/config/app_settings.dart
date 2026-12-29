@@ -1172,12 +1172,30 @@ class TerminalSettings {
         );
       }
     }
-    final defaultTerminal = _string(
+    var defaultTerminal = _string(
       map,
       'default_terminal',
       defaults.defaultTerminal,
       'terminal.default_terminal',
     );
+    if (defaults.platform == AppHostPlatform.linux) {
+      // The public sample selects Windows Terminal. Earlier Linux versions
+      // also persisted the stock Windows Alacritty path. Migrate only the
+      // unmodified profiles, leaving user-defined executables intact.
+      final stock = AppSettings.terminalDefaults(
+        AppHostPlatform.windows,
+      ).profiles;
+      if (profiles['alacritty'] == stock['alacritty']) {
+        profiles['alacritty'] = defaultProfiles['alacritty']!;
+        if (defaultTerminal == 'alacritty') {
+          defaultTerminal = defaults.defaultTerminal;
+        }
+      }
+      if (defaultTerminal == 'windows_terminal' &&
+          profiles[defaultTerminal] == stock[defaultTerminal]) {
+        defaultTerminal = defaults.defaultTerminal;
+      }
+    }
     if (!profiles.containsKey(defaultTerminal)) {
       throw SettingsValidationException(
         'terminal.default_terminal',

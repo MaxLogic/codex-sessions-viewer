@@ -173,6 +173,40 @@ void main() {
     }
   });
 
+  test(
+    'Linux opens the packaged sample and saved Windows defaults with a native terminal',
+    () {
+      final defaults = AppSettings.terminalDefaults(AppHostPlatform.linux);
+      final windows = AppSettings.terminalDefaults(AppHostPlatform.windows);
+      final sample = TomlDocument.parse(
+        File('../settings.sample.toml').readAsStringSync(),
+      ).toMap();
+      for (final input in [
+        Map<String, dynamic>.from(sample['terminal'] as Map),
+        windows.toTomlMap(),
+        {...windows.toTomlMap(), 'default_terminal': 'windows_terminal'},
+      ]) {
+        final result = TerminalSettings.fromMap(input, defaults);
+        expect(result.defaultTerminal, 'x-terminal-emulator');
+        expect(result.profiles['alacritty']?.exe, 'alacritty');
+        expect(TerminalSettings.fromMap(result.toTomlMap(), defaults), result);
+      }
+      final custom = TerminalSettings.fromMap({
+        'default_terminal': 'alacritty',
+        'alacritty': {'exe': '/opt/custom terminal'},
+      }, defaults);
+      expect(custom.defaultTerminal, 'alacritty');
+      expect(custom.profiles['alacritty']?.exe, '/opt/custom terminal');
+      expect(
+        TerminalSettings.fromMap(
+          Map<String, dynamic>.from(sample['terminal'] as Map),
+          windows,
+        ).defaultTerminal,
+        'windows_terminal',
+      );
+    },
+  );
+
   test('creates default settings.toml when missing', () async {
     final repository = SettingsRepository(settingsFile);
 
@@ -253,9 +287,10 @@ void main() {
           ],
         ),
       ),
-      terminal: const TerminalSettings(
+      terminal: TerminalSettings(
         defaultTerminal: 'windows_terminal',
         profiles: {
+          ...defaults.terminal.profiles,
           'alacritty': TerminalProfileSettings(
             enabled: false,
             exe: r'C:\Tools\Alacritty\alacritty.exe',

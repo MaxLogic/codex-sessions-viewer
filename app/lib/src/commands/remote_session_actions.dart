@@ -29,13 +29,18 @@ class RemoteSessionActions {
     Future<bool> Function(String)? fileExists,
     Future<bool> Function(String)? directoryExists,
     Future<bool> Function(String, String?)? harnessAvailable,
+    Future<ProcessResult> Function(String, List<String>)? runProbe,
   }) : fileExists = fileExists ?? ((path) => File(path).exists()),
        directoryExists =
            directoryExists ?? ((path) => Directory(path).exists()),
        harnessAvailable =
            harnessAvailable ??
-           ((name, distro) =>
-               _harnessAvailable(name, distro, settings.terminal.platform));
+           ((name, distro) => _harnessAvailable(
+             name,
+             distro,
+             settings.terminal.platform,
+             runProbe ?? AppEnvironment.run,
+           ));
 
   final File databaseFile;
   final AppSettings settings;
@@ -157,18 +162,15 @@ class RemoteSessionActions {
     String harness,
     String? distro,
     AppHostPlatform host,
+    Future<ProcessResult> Function(String, List<String>) run,
   ) async {
     try {
       final result =
           await (host == AppHostPlatform.linux
-                  ? AppEnvironment.run(loginShell, [
-                      '-l',
-                      '-c',
-                      'command -v $harness',
-                    ])
+                  ? run(loginShell, ['-l', '-c', 'command -v $harness'])
                   : distro == null
-                  ? AppEnvironment.run('where.exe', [harness])
-                  : AppEnvironment.run('wsl.exe', [
+                  ? run('where.exe', [harness])
+                  : run('wsl.exe', [
                       '-d',
                       distro,
                       '--',

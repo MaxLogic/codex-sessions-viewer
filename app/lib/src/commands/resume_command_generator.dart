@@ -13,10 +13,13 @@ enum ResumeSessionSourceType {
 
   bool get nativePosix => this == linux || this == macos;
 
-  bool canLaunchOn(AppHostPlatform host) => switch (host) {
+  bool canLaunchOn(AppHostPlatform host) =>
+      host != AppHostPlatform.macos && isLocalTo(host);
+
+  bool isLocalTo(AppHostPlatform host) => switch (host) {
     AppHostPlatform.windows => this == windows || this == wsl,
     AppHostPlatform.linux => this == linux,
-    AppHostPlatform.macos => false,
+    AppHostPlatform.macos => this == macos,
   };
 }
 

@@ -32,8 +32,13 @@ class FolderLauncher {
     if (host == AppHostPlatform.windows) {
       await AppEnvironment.start(exe, args);
     } else {
-      final result = await AppEnvironment.run(exe, args);
-      if (result.exitCode != 0) {
+      // xdg-open can stay alive for the lifetime of the file manager.
+      // Report immediate failures without keeping the hub controls busy.
+      final result = await Future.any<ProcessResult?>([
+        AppEnvironment.run(exe, args),
+        Future<ProcessResult?>.delayed(const Duration(seconds: 2), () => null),
+      ]);
+      if (result != null && result.exitCode != 0) {
         throw ProcessException(
           exe,
           args,

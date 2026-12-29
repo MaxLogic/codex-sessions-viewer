@@ -1,3 +1,4 @@
+import 'package:codex_sessions_viewer/src/platform/app_environment.dart';
 import 'package:codex_sessions_viewer/src/commands/posix_command_line.dart';
 import 'package:codex_sessions_viewer/src/commands/resume_command_generator.dart';
 import 'package:codex_sessions_viewer/src/config/app_settings.dart';
@@ -51,7 +52,14 @@ void main() {
       final spec = result.terminalLaunchSpec!;
       expect(spec.executable, profile);
       expect(spec.arguments.last, result.platformResumeCommand);
-      expect(spec.arguments.sublist(spec.arguments.length - 4), [
+      expect(spec.arguments, [
+        ...const {
+          'kitty': <String>[],
+          'gnome-terminal': ['--'],
+          'alacritty': ['-e'],
+          'konsole': ['-e'],
+          'x-terminal-emulator': ['-e'],
+        }[profile]!,
         loginShell,
         '-l',
         '-c',
@@ -131,6 +139,37 @@ void main() {
         AppHostPlatform.macos,
       ).command('/a.txt', reveal: true).$2,
       ['-R', '/a.txt'],
+    );
+  });
+
+  test('login shell only accepts known POSIX shells at trusted paths', () {
+    for (final (shell, expected) in [
+      ('/usr/bin/bash', '/usr/bin/bash'),
+      ('/bin/zsh', '/bin/zsh'),
+      ('/usr/bin/fish', '/bin/sh'),
+      ('/tmp/sh', '/bin/sh'),
+      ('/bin/sh -i', '/bin/sh'),
+      (null, '/bin/sh'),
+    ]) {
+      AppEnvironment.scoped(
+        environment: {'SHELL': ?shell},
+        admit: (_, _, _, _) => fail('no processes expected'),
+        workingDirectory: '/tmp',
+        body: () {
+          final spec = commands(
+            ResumeSessionSourceType.linux,
+          ).terminalLaunchSpec!;
+          expect(spec.arguments[1], expected);
+        },
+      );
+    }
+    expect(
+      ResumeSessionSourceType.macos.isLocalTo(AppHostPlatform.macos),
+      isTrue,
+    );
+    expect(
+      ResumeSessionSourceType.macos.canLaunchOn(AppHostPlatform.macos),
+      isFalse,
     );
   });
 }

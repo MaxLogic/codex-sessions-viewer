@@ -1,3 +1,4 @@
+import 'package:codex_sessions_viewer/src/platform/app_environment.dart';
 import 'dart:io';
 
 import 'package:codex_sessions_viewer/src/commands/remote_session_actions.dart';
@@ -118,6 +119,38 @@ void main() {
       );
       expect(result.directory, '/home/project');
       expect((await actions().inspect(row)).resume, isNull);
+    },
+  );
+
+  test(
+    'probe uses the login shell and rejects an unavailable Linux harness',
+    () async {
+      db.execute(
+        "update history_sessions set environment='linux', source_file_path='/home/dev/s.jsonl', working_directory='/home/project'",
+      );
+      for (final exit in [0, 1]) {
+        final calls = <String>[];
+        final actions = RemoteSessionActions(
+          databaseFile: file,
+          settings: fixtureDefaultSettings().copyWith(
+            terminal: AppSettings.terminalDefaults(AppHostPlatform.linux),
+          ),
+          fileExists: (_) async => true,
+          directoryExists: (_) async => true,
+          runProbe: (exe, args) async {
+            calls.addAll([exe, ...args]);
+            return ProcessResult(1, exit, '', '');
+          },
+        );
+        final result = await AppEnvironment.scoped(
+          environment: const {'SHELL': '/bin/bash'},
+          admit: (_, _, _, _) => fail('unexpected process'),
+          workingDirectory: '/tmp',
+          body: () => actions.inspect(row),
+        );
+        expect(calls, ['/bin/bash', '-l', '-c', 'command -v codex']);
+        expect(result.resume != null, exit == 0);
+      }
     },
   );
 }
