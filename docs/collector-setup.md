@@ -127,11 +127,18 @@ mean that the harness executable is on PATH or currently running.
 
 | Check | Behavior |
 | --- | --- |
-| Configuration | Readable roots, parseable harness configuration, expected hook registration. `hook_state` is `registered`, `different_arguments` (a managed hook exists with another executable path, roots or database) or `absent` |
+| Configuration | Readable roots, parseable harness configuration, expected hook registration. `hook_state` is `registered`, `different_arguments` (a changed executable path, roots, database or legacy Codex notify chain) or `absent` |
 | Database | Read-only schema, ownership and parser/cost writer-version agreement |
 | Queue/status | Pending and claimed work for the selected harness, last collection time, global pending uploads |
 | `--local-proof` | Ingest one synthetic session and message through the actual collector into a temporary standalone database, verify rows, then clean up |
 | `--check-hub` | Explicit authenticated read-only request to `/v1/verify`; no history upload or outbox drain |
+
+For legacy Codex notifications, `hook_registered` reports whether the collector
+appears in the chain. `hook_detail` lists executable names and flags missing
+local files specified by absolute path. Relative commands and network shares
+are left unchecked. Status follows up to 16 links without running commands
+or printing their arguments. Registration alone does not confirm delivery.
+Review the setup preview before migrating to lifecycle hooks.
 
 `last_scan_finished_utc` and pending uploads refer to the shared database.
 `last_collection_utc` is the timestamp of the latest parsed session for the

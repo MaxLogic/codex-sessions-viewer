@@ -422,17 +422,76 @@ fn installation(o: &Options) -> Result<Installation, String> {
     })
 }
 
-pub(super) fn has_legacy_notify(o: &Options) -> bool {
-    read_config(&o.config)
-        .ok()
-        .and_then(|original| {
-            original
-                .trim_start_matches('\u{feff}')
-                .parse::<toml_edit::DocumentMut>()
-                .ok()
-        })
-        .and_then(|doc| notify_array(&doc).ok())
-        .is_some_and(|argv| !argv.is_empty())
+/// Report the configured chain without executing it or relaxing the checks
+/// on which wrappers setup can safely migrate. Never return command arguments.
+pub(super) fn legacy_notify(o: &Options) -> Option<(bool, String)> {
+    let text = read_config(&o.config).ok()?;
+    let doc = text.trim_start_matches('\u{feff}').parse().ok()?;
+    let mut args = notify_array(&doc).ok()?;
+    if args.is_empty() {
+        return None;
+    }
+    let mut links = Vec::new();
+    let mut found = false;
+    for depth in 0..16 {
+        let Some(exe) = args.first().filter(|s| !s.is_empty()) else {
+            links.push("invalid command".to_owned());
+            break;
+        };
+        found |= is_managed(&args, "codex", "notify");
+        let name = exe.rsplit(['/', '\\']).next().unwrap_or_default();
+        let mut label = if !name.is_empty()
+            && name.len() <= 100
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || "._- ".contains(c))
+        {
+            name.to_owned()
+        } else {
+            "configured command".to_owned()
+        };
+        // Relative commands depend on the launching harness's working
+        // directory and PATH. Never probe a configured network share.
+        if Path::new(exe).is_absolute()
+            && !exe.starts_with(r"\\")
+            && !exe.starts_with("//")
+            && !Path::new(exe).is_file()
+        {
+            label.push_str(" (missing)");
+        }
+        links.push(label);
+        let mut flags = args
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| *s == "--previous-notify");
+        let Some((index, _)) = flags.next() else {
+            break;
+        };
+        if depth == 15 || flags.next().is_some() {
+            links.push("ambiguous or too deeply nested".to_owned());
+            break;
+        }
+        let Some(inner) = args
+            .get(index + 1)
+            .and_then(|s| serde_json::from_str(s).ok())
+        else {
+            links.push("unreadable predecessor".to_owned());
+            break;
+        };
+        args = inner;
+    }
+    let prefix = if found {
+        "Collector registered through legacy notify."
+    } else {
+        "Legacy notify configured."
+    };
+    Some((
+        found,
+        format!(
+            "{prefix} {}. Review migration to lifecycle hooks.",
+            links.join(" → ")
+        ),
+    ))
 }
 
 pub(super) fn detection(o: &Options) -> Result<Plan, String> {

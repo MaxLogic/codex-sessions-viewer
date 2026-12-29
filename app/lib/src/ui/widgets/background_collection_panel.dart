@@ -171,7 +171,7 @@ class _BackgroundCollectionPanelState extends State<BackgroundCollectionPanel> {
 
   static String _hookText(HookStatus hook) => switch (hook.state) {
     HookInstallState.installed => 'Installed',
-    HookInstallState.outdated => 'Out of date. Update to fix.',
+    HookInstallState.outdated => hook.detail ?? 'Out of date. Update to fix.',
     HookInstallState.notInstalled => 'Not installed',
     HookInstallState.error =>
       'Needs attention: ${hook.detail ?? 'the configuration could not be checked.'}',
