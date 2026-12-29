@@ -1,5 +1,5 @@
 import 'package:codex_sessions_viewer/src/ui/widgets/app_button.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -48,7 +48,14 @@ void main() {
     final taps = await pump(tester, showIcons: true, showText: false);
     expect(find.text('Refresh'), findsNothing);
     expect(find.byIcon(Icons.refresh), findsOneWidget);
-    expect(find.byTooltip('Refresh'), findsOneWidget);
+    final tooltip = tester.widget<Tooltip>(
+      find.ancestor(
+        of: find.byIcon(Icons.refresh),
+        matching: find.byType(Tooltip),
+      ),
+    );
+    expect(tooltip.message, 'Refresh');
+    expect(tooltip.excludeFromSemantics, isTrue);
     expect(
       tester.getSemantics(find.byType(OutlinedButton)),
       matchesSemantics(

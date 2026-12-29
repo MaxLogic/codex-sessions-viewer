@@ -15,7 +15,7 @@ import 'package:codex_sessions_viewer/src/ui/screens/settings_screen.dart';
 import 'package:codex_sessions_viewer/src/ui/widgets/reparse_settings_notice.dart';
 import 'package:codex_sessions_viewer/src/ui/themes.dart';
 import 'package:codex_sessions_viewer/src/ui/scan_activity.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';

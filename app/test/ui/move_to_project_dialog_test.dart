@@ -1,7 +1,7 @@
 import 'package:codex_sessions_viewer/src/database/project_tag_state.dart';
 import 'package:codex_sessions_viewer/src/ui/dialogs/move_to_project_dialog.dart';
 import 'package:codex_sessions_viewer/src/ui/models/session_project_change.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 const _worktree = SessionProjectAssignment(

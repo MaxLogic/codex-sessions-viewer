@@ -4,7 +4,7 @@ import 'package:codex_sessions_viewer/src/scanner/resident_collector_client.dart
 import 'package:codex_sessions_viewer/src/scanner/collector_process.dart';
 import 'package:codex_sessions_viewer/src/ui/widgets/collector_status.dart';
 import 'package:codex_sessions_viewer/src/ui/themes.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 

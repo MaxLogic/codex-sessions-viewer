@@ -1,16 +1,36 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:codex_sessions_viewer/src/config/app_settings.dart';
 import 'package:codex_sessions_viewer/src/config/default_session_folders.dart';
+import 'package:codex_sessions_viewer/src/platform/app_locations.dart';
 import 'package:codex_sessions_viewer/src/platform/wsl_default_distro_detector.dart';
 import 'package:codex_sessions_viewer/src/window/window_state.dart';
 import 'package:codex_sessions_viewer/main.dart' as app;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
-import 'package:window_manager/window_manager.dart' as wm;
+import 'package:window_manager/window_manager.dart';
 
 void main() {
+  test(
+    'GTK round-trips the pre-show content size without adding decorations',
+    () {
+      const saved = Rect.fromLTWH(-950, 60, 800, 600);
+      final shown = _DecoratedWindow(saved);
+      expect(
+        PluginAppWindowManager.placementBounds(shown, AppHostPlatform.linux),
+        saved,
+      );
+      for (final platform in [AppHostPlatform.windows, AppHostPlatform.macos]) {
+        expect(
+          PluginAppWindowManager.placementBounds(shown, platform),
+          const Rect.fromLTWH(-950, 60, 810, 640),
+        );
+      }
+    },
+  );
+
   test('window state storage round-trips through settings.toml', () async {
     final temp = await Directory.systemTemp.createTemp('csv_window_state_');
     addTearDown(() async {
@@ -109,10 +129,7 @@ void main() {
           isMaximized: false,
         ),
       );
-      final manager = _FakeWindowManager()
-        ..position = const Offset(0, 0)
-        ..size = const Size(1920, 1080)
-        ..maximized = true;
+      final manager = _FakeWindowManager();
       final controller = AppWindowStateController(
         store: store,
         manager: manager,
@@ -121,7 +138,12 @@ void main() {
         ]),
       );
 
-      controller.onWindowMaximize();
+      await controller.restoreAndTrack();
+      manager
+        ..position = const Offset(0, 0)
+        ..size = const Size(1920, 1080)
+        ..maximized = true
+        ..notifyChange();
       await _flushMicrotasks();
 
       expect(
@@ -153,7 +175,8 @@ void main() {
         ]),
       );
 
-      controller.onWindowMaximize();
+      await controller.restoreAndTrack();
+      manager.notifyChange();
       await _flushMicrotasks();
 
       expect(
@@ -217,7 +240,9 @@ void main() {
       ]),
     );
 
-    controller.onWindowResized();
+    await controller.restoreAndTrack();
+    manager.maximized = false;
+    manager.notifyChange();
     await _flushMicrotasks();
 
     expect(
@@ -287,6 +312,72 @@ void main() {
     expect(manager.maximizeCount, 1);
     expect(manager.listenerAdded, isTrue);
   });
+
+  test(
+    'restore keeps a secondary display left of the primary and ignores minimized bounds',
+    () async {
+      const saved = PersistedWindowState(
+        x: -1200,
+        y: 80,
+        width: 900,
+        height: 640,
+        isMaximized: false,
+      );
+      final store = _MemoryWindowStateStore(saved);
+      final manager = _FakeWindowManager();
+      final controller = AppWindowStateController(
+        store: store,
+        manager: manager,
+        displayProvider: const _FakeDisplayProvider([
+          Rect.fromLTWH(0, 0, 1920, 1080),
+          Rect.fromLTWH(-1600, 0, 1600, 900),
+        ]),
+      );
+      await controller.restoreAndTrack();
+      expect(manager.bounds, const Rect.fromLTWH(-1200, 80, 900, 640));
+      expect(manager.maximized, isFalse);
+      manager
+        ..minimized = true
+        ..position = const Offset(-32000, -32000)
+        ..notifyChange();
+      await _flushMicrotasks();
+      expect(store.saved, isEmpty);
+      manager
+        ..minimized = false
+        ..position = const Offset(-1100, 60)
+        ..notifyChange();
+      await _flushMicrotasks();
+      expect(store.saved.single.x, -1100);
+      await controller.dispose();
+      expect(manager.listenerAdded, isFalse);
+    },
+  );
+
+  test(
+    'a resize burst saves the latest bounds after an in-flight save',
+    () async {
+      final store = _PausedWindowStateStore();
+      final manager = _FakeWindowManager();
+      final controller = AppWindowStateController(
+        store: store,
+        manager: manager,
+      );
+      await controller.restoreAndTrack();
+      manager
+        ..maximized = false
+        ..notifyChange()
+        ..size = const Size(950, 620)
+        ..notifyChange()
+        ..size = const Size(1020, 710)
+        ..notifyChange();
+      expect(store.started, 1);
+      store.resume.complete();
+      await _flushMicrotasks();
+      expect(store.saved.map((state) => state.width), [800, 1020]);
+      expect(store.state?.height, 710);
+      await controller.dispose();
+    },
+  );
 
   test('restore treats barely visible windows as off-screen', () async {
     final store = _MemoryWindowStateStore(
@@ -377,6 +468,20 @@ class _MemoryWindowStateStore implements WindowStatePersistence {
   }
 }
 
+class _PausedWindowStateStore extends _MemoryWindowStateStore {
+  _PausedWindowStateStore() : super(null);
+
+  final resume = Completer<void>();
+  int started = 0;
+
+  @override
+  Future<void> save(PersistedWindowState state) async {
+    started++;
+    await resume.future;
+    await super.save(state);
+  }
+}
+
 class _ThrowingWindowStateStore implements WindowStatePersistence {
   @override
   Future<PersistedWindowState?> load() async =>
@@ -384,6 +489,25 @@ class _ThrowingWindowStateStore implements WindowStatePersistence {
 
   @override
   Future<void> save(PersistedWindowState state) async {}
+}
+
+// Before GTK maps the window it accepts a content size at a frame position.
+// Once mapped, the frame includes a title bar and borders.
+class _DecoratedWindow implements Window {
+  _DecoratedWindow(this.placement);
+  final Rect placement;
+
+  @override
+  get bounds =>
+      (placement.topLeft & Size(placement.width + 10, placement.height + 40))
+          .toNative();
+
+  @override
+  get contentBounds => placement.shift(const Offset(5, 35)).toNative();
+
+  @override
+  Never noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError(invocation.memberName.toString());
 }
 
 class _FakeDisplayProvider implements WindowDisplayProvider {
@@ -402,44 +526,38 @@ class _FakeWindowManager implements AppWindowManager {
   final positions = <Offset>[];
   final sizes = <Size>[];
   var maximizeCount = 0;
-  var listenerAdded = false;
+  var minimized = false;
+  VoidCallback? listener;
+  bool get listenerAdded => listener != null;
+  void notifyChange() => listener?.call();
 
   @override
-  void addListener(wm.WindowListener listener) {
-    listenerAdded = true;
+  void startTracking(VoidCallback onChange) => listener = onChange;
+
+  @override
+  void dispose() => listener = null;
+
+  @override
+  Rect get bounds => position & size;
+
+  @override
+  set bounds(Rect value) {
+    position = value.topLeft;
+    size = value.size;
+    positions.add(position);
+    sizes.add(size);
   }
 
   @override
-  Future<void> ensureInitialized() async {}
+  bool get isMaximized => maximized;
 
   @override
-  Future<Offset> getPosition() async => position;
+  bool get isMinimized => minimized;
 
   @override
-  Future<Size> getSize() async => size;
-
-  @override
-  Future<bool> isMaximized() async => maximized;
-
-  @override
-  Future<void> maximize() async {
+  void maximize() {
     maximizeCount++;
     maximized = true;
-  }
-
-  @override
-  void removeListener(wm.WindowListener listener) {}
-
-  @override
-  Future<void> setPosition(Offset position) async {
-    this.position = position;
-    positions.add(position);
-  }
-
-  @override
-  Future<void> setSize(Size size) async {
-    this.size = size;
-    sizes.add(size);
   }
 }
 

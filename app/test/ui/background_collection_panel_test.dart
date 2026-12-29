@@ -12,7 +12,7 @@ import 'package:codex_sessions_viewer/src/background_collection/collector_autost
 import 'package:codex_sessions_viewer/src/ui/screens/settings_screen.dart';
 import 'package:codex_sessions_viewer/src/ui/widgets/app_button.dart';
 import 'package:codex_sessions_viewer/src/ui/widgets/background_collection_panel.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';

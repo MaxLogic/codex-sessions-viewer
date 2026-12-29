@@ -17,7 +17,7 @@ import 'package:codex_sessions_viewer/src/database/database_migrator.dart';
 import 'package:codex_sessions_viewer/src/database/maintenance_job.dart';
 import 'package:codex_sessions_viewer/src/scanner/resident_collector_client.dart';
 import 'package:codex_sessions_viewer/src/ui/screens/sessions_screen.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import '../support/scripted_collector_bridge.dart';
 

@@ -5,7 +5,7 @@ import 'dart:io';
 import 'package:codex_sessions_viewer/src/app/hub_data_source.dart';
 import 'package:codex_sessions_viewer/src/config/app_settings.dart';
 import 'package:codex_sessions_viewer/src/ui/screens/hub_sessions_screen.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import '../support/hub_fixture.dart';

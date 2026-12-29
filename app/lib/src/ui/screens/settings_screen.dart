@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../accessibility/announcement_service.dart';
 import '../../background_collection/background_collection.dart';

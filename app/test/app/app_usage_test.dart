@@ -10,7 +10,7 @@ import 'package:codex_sessions_viewer/src/database/database_generation.dart';
 import 'package:codex_sessions_viewer/src/database/collector_versions.dart';
 import 'package:codex_sessions_viewer/src/ui/screens/sessions_screen.dart';
 import 'package:codex_sessions_viewer/src/usage/usage_summary.dart';
-import 'package:flutter/material.dart'
+import 'package:material_ui/material_ui.dart'
     show FilterChip, TextField, DateRangePickerDialog, SizedBox;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqlite3/sqlite3.dart';

@@ -19,7 +19,9 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 version: 1.0.0+1
 
 environment:
+  # Preserve the app language version. Flutter 3.50 supplies Dart 3.14.
   sdk: ^3.12.1
+  flutter: ">=3.50.0"
 
 # Dependencies specify other packages that your package needs in order to work.
 # To automatically upgrade your package dependencies to the latest versions
@@ -34,14 +36,15 @@ dependencies:
   # The following adds the Cupertino Icons font to your application.
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^2.0.0
+  material_ui: ^1.14.0
   toml: ^0.18.0
   sqlite3: ^3.9.2
   ffi: ^2.2.0
   path: ^1.9.1
   xml: ^7.0.1
   crypto: ^3.0.7
-  window_manager: ^0.5.1
-  screen_retriever: ^0.2.1
+  window_manager: ^0.7.2
+  screen_retriever: ^0.4.2
   flutter_svg: ^2.3.0
   file_selector: ^1.1.0
   intl: ^0.20.2

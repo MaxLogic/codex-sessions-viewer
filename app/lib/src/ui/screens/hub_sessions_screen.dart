@@ -2,7 +2,7 @@ import 'package:codex_sessions_viewer/src/platform/app_environment.dart';
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app/hub_data_source.dart';
 import '../../commands/remote_session_actions.dart';

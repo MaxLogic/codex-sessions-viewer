@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Shows a modal progress bar only when an export is still running after two
 /// seconds. The dialog is removed on success and failure alike.

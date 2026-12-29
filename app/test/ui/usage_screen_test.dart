@@ -2,7 +2,7 @@ import 'package:codex_sessions_viewer/src/accessibility/announcement_service.dar
 import 'package:codex_sessions_viewer/src/ui/number_formatting.dart';
 import 'package:codex_sessions_viewer/src/ui/screens/usage_screen.dart';
 import 'package:codex_sessions_viewer/src/usage/usage_summary.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

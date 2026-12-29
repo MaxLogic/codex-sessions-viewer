@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// The "Show icons" and "Show text on buttons" settings, provided above the
 /// app so every [AppButton] follows them.

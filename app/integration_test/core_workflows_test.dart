@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:codex_sessions_viewer/src/app/runtime_session_controller.dart';
@@ -8,8 +9,9 @@ import 'package:codex_sessions_viewer/src/database/database_migrator.dart';
 import 'package:codex_sessions_viewer/src/ui/models/session_label_formatter.dart';
 import 'package:codex_sessions_viewer/src/ui/screens/sessions_screen.dart';
 import 'package:codex_sessions_viewer/src/usage/usage_summary.dart';
-import 'package:flutter/material.dart';
+import 'package:codex_sessions_viewer/src/window/window_state.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 
@@ -21,6 +23,28 @@ import '../test/support/test_environment.dart';
 Future<void> main() => TestEnvironment.testMain(_main);
 
 void _main() {
+  test('desktop window reports work areas and native bounds changes', () async {
+    final manager = PluginAppWindowManager();
+    addTearDown(manager.dispose);
+    final frames = await const ScreenRetrieverDisplayProvider().visibleFrames();
+    expect(frames, isNotEmpty);
+    final original = manager.bounds;
+    expect(original.isEmpty, isFalse);
+    addTearDown(() => manager.bounds = original);
+    final moved = Completer<void>();
+    manager.startTracking(() {
+      if (!moved.isCompleted) moved.complete();
+    });
+    final target = original.shift(const Offset(12, 8));
+    manager.bounds = target;
+    await moved.future.timeout(const Duration(seconds: 10));
+    final actual = manager.bounds;
+    expect(actual.left, closeTo(target.left, 1));
+    expect(actual.top, closeTo(target.top, 1));
+    expect(actual.width, closeTo(target.width, 1));
+    expect(actual.height, closeTo(target.height, 1));
+  }, skip: !Platform.isWindows);
+
   test('core local workflows work together on fixtures', () async {
     final temp = await Directory.systemTemp.createTemp('csv_integration_');
     addTearDown(() => deleteCollectorFixture(temp));

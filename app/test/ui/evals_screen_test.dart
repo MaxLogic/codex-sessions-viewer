@@ -2,7 +2,7 @@ import 'package:codex_sessions_viewer/src/export/eval_dataset_exporter.dart';
 import 'package:codex_sessions_viewer/src/ui/models/session_row_view_model.dart';
 import 'package:codex_sessions_viewer/src/ui/screens/evals_screen.dart';
 import 'package:codex_sessions_viewer/src/platform/app_locations.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

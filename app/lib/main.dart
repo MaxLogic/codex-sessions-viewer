@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'src/background_collection/background_collection.dart';
 import 'src/benchmark/scan_memory_benchmark.dart';

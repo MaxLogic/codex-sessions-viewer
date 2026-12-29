@@ -16,7 +16,7 @@ void initializeViewerBinding() {
 
 class _ViewerBinding extends WidgetsFlutterBinding with WindowsSemanticsRoot {}
 
-/// Flutter 3.47.9 on Windows permanently adopts the first arriving subtree as
+/// Flutter on Windows (3.47.9 and 3.50.4) adopts the first arriving subtree as
 /// its AXTree root. If this is a child, parenting it later dereferences null
 /// in AccessibilityBridge::CreateRemoveReparentedNodesUpdate. Guard only the
 /// initial snapshot of the viewer's single window. Deltas are normal after it.

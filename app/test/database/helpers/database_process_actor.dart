@@ -3,6 +3,12 @@ import 'dart:io';
 import 'package:codex_sessions_viewer/src/database/database_connection.dart';
 
 Future<void> main(List<String> arguments) async {
+  if (arguments.length == 1 && arguments.single == 'prepare') {
+    stdout.writeln('assets ready');
+    await stdout.flush();
+    await stdin.drain<void>();
+    return;
+  }
   if (arguments.length != 3) {
     stderr.writeln(
       'usage: database_process_actor <database> <hold|write> <signal-base>',

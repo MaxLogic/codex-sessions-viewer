@@ -12,7 +12,7 @@ import 'package:codex_sessions_viewer/src/ui/themes.dart';
 import 'package:codex_sessions_viewer/src/ui/widgets/command_preview.dart';
 import 'package:codex_sessions_viewer/src/ui/widgets/conversation_view.dart';
 import 'package:codex_sessions_viewer/src/ui/widgets/focus_reader_view.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';

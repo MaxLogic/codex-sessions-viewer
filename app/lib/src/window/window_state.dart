@@ -1,9 +1,11 @@
 import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:screen_retriever/screen_retriever.dart';
-import 'package:window_manager/window_manager.dart' as wm;
+import 'package:window_manager/window_manager.dart';
 
 import '../config/app_settings.dart';
+import '../platform/app_locations.dart';
 
 class PersistedWindowState {
   const PersistedWindowState({
@@ -82,51 +84,71 @@ class WindowStateStore implements WindowStatePersistence {
 }
 
 abstract interface class AppWindowManager {
-  Future<void> ensureInitialized();
-  Future<void> setSize(Size size);
-  Future<void> setPosition(Offset position);
-  Future<void> maximize();
-  Future<bool> isMaximized();
-  Future<Offset> getPosition();
-  Future<Size> getSize();
-  void addListener(wm.WindowListener listener);
-  void removeListener(wm.WindowListener listener);
+  Rect get bounds;
+  set bounds(Rect value);
+  bool get isMaximized;
+  bool get isMinimized;
+  void maximize();
+  void startTracking(VoidCallback onChange);
+  void dispose();
 }
 
 class PluginAppWindowManager implements AppWindowManager {
-  PluginAppWindowManager([wm.WindowManager? manager])
-    : _manager = manager ?? wm.windowManager;
-
-  final wm.WindowManager _manager;
-
-  @override
-  void addListener(wm.WindowListener listener) =>
-      _manager.addListener(listener);
-
-  @override
-  Future<void> ensureInitialized() => _manager.ensureInitialized();
+  // Resolve lazily inside best-effort startup, before the runner shows the
+  // first frame. Keep the same native window even if focus later changes.
+  Window? _window;
+  Window get _target => _window ??=
+      WindowManager.instance.getCurrent() ??
+      (throw StateError('No viewer window available'));
+  ListenerId? _listener;
 
   @override
-  Future<Offset> getPosition() => _manager.getPosition();
+  Rect get bounds => placementBounds(_target, AppLocations.currentPlatform);
+
+  @visibleForTesting
+  static Rect placementBounds(Window window, AppHostPlatform platform) {
+    final frame = window.bounds.toRect();
+    // GTK restores before mapping, when frame decorations measure zero.
+    // Keep the frame origin but persist the content size, as gtk_window_resize
+    // expects, so a title bar is never added again on the next launch.
+    if (platform == AppHostPlatform.linux) {
+      return frame.topLeft & window.contentBounds.toRect().size;
+    }
+    return frame;
+  }
 
   @override
-  Future<Size> getSize() => _manager.getSize();
+  set bounds(Rect value) => _target.bounds = value.toNative();
 
   @override
-  Future<bool> isMaximized() => _manager.isMaximized();
+  bool get isMaximized => _target.isMaximized;
 
   @override
-  Future<void> maximize() => _manager.maximize();
+  bool get isMinimized => _target.isMinimized;
 
   @override
-  void removeListener(wm.WindowListener listener) =>
-      _manager.removeListener(listener);
+  void maximize() => _target.maximize();
 
   @override
-  Future<void> setPosition(Offset position) => _manager.setPosition(position);
+  void startTracking(VoidCallback onChange) {
+    _listener ??= _target.addListener((event) {
+      if (event is WindowMovedEvent ||
+          event is WindowResizedEvent ||
+          event is WindowMaximizedEvent ||
+          event is WindowRestoredEvent) {
+        onChange();
+      }
+    });
+  }
 
   @override
-  Future<void> setSize(Size size) => _manager.setSize(size);
+  void dispose() {
+    final id = _listener;
+    if (id != null) _window?.removeListener(id);
+    _listener = null;
+    _window?.dispose();
+    _window = null;
+  }
 }
 
 abstract interface class WindowDisplayProvider {
@@ -138,20 +160,25 @@ class ScreenRetrieverDisplayProvider implements WindowDisplayProvider {
 
   @override
   Future<List<Rect>> visibleFrames() async {
-    final displays = await screenRetriever.getAllDisplays();
-    return [
-      for (final display in displays)
-        Rect.fromLTWH(
-          (display.visiblePosition ?? Offset.zero).dx,
-          (display.visiblePosition ?? Offset.zero).dy,
-          (display.visibleSize ?? display.size).width,
-          (display.visibleSize ?? display.size).height,
-        ),
-    ];
+    final displays = DisplayManager.instance.getAll();
+    try {
+      final frames = <Rect>[];
+      for (final display in displays) {
+        final area = display.workArea.toRect();
+        if (!area.isEmpty) {
+          frames.insert(display.isPrimary ? 0 : frames.length, area);
+        }
+      }
+      return frames;
+    } finally {
+      for (final display in displays) {
+        display.dispose();
+      }
+    }
   }
 }
 
-class AppWindowStateController with wm.WindowListener {
+class AppWindowStateController {
   AppWindowStateController({
     required this.store,
     AppWindowManager? manager,
@@ -164,7 +191,6 @@ class AppWindowStateController with wm.WindowListener {
   final WindowDisplayProvider displayProvider;
 
   Future<void> restoreAndTrack() async {
-    await windowManager.ensureInitialized();
     // First launch and unreadable placements start maximized; a saved window
     // reopens the way it was left.
     var maximize = true;
@@ -172,8 +198,12 @@ class AppWindowStateController with wm.WindowListener {
       final state = await store.load();
       if (state != null) {
         final placement = await _validatedPlacement(state);
-        await windowManager.setSize(Size(placement.width, placement.height));
-        await windowManager.setPosition(Offset(placement.x, placement.y));
+        windowManager.bounds = Rect.fromLTWH(
+          placement.x,
+          placement.y,
+          placement.width,
+          placement.height,
+        );
         maximize = state.isMaximized;
       }
     } on Object {
@@ -181,88 +211,73 @@ class AppWindowStateController with wm.WindowListener {
       // Normal settings startup reports configuration problems separately.
     }
     if (maximize) {
-      await windowManager.maximize();
+      windowManager.maximize();
     }
-    windowManager.addListener(this);
+    windowManager.startTracking(_placementChanged);
   }
+
+  bool _saving = false;
+  bool _pending = false;
+  bool _disposed = false;
 
   Future<void> dispose() async {
-    windowManager.removeListener(this);
+    _disposed = true;
+    windowManager.dispose();
   }
 
-  @override
-  void onWindowMoved() {
-    unawaited(_saveBestEffort(preserveBoundsWhenMaximized: true));
+  // Native move/resize events can arrive throughout a drag. Serialize writes
+  // and read the latest bounds once more if the window changed during I/O.
+  void _placementChanged() {
+    if (_disposed) return;
+    _pending = true;
+    if (!_saving) unawaited(_saveBestEffort());
   }
 
-  @override
-  void onWindowResized() {
-    unawaited(_saveBestEffort(preserveBoundsWhenMaximized: true));
-  }
-
-  @override
-  void onWindowMaximize() {
-    unawaited(
-      _saveBestEffort(
-        maximizedOverride: true,
-        preserveBoundsWhenMaximized: true,
-      ),
-    );
-  }
-
-  @override
-  void onWindowUnmaximize() {
-    unawaited(_saveBestEffort(maximizedOverride: false));
-  }
-
-  /// Window events fire during drags and resizes; a failed save must not
-  /// surface as an unhandled error.
-  Future<void> _saveBestEffort({
-    bool? maximizedOverride,
-    bool preserveBoundsWhenMaximized = false,
-  }) async {
+  Future<void> _saveBestEffort() async {
+    _saving = true;
     try {
-      await _saveCurrent(
-        maximizedOverride: maximizedOverride,
-        preserveBoundsWhenMaximized: preserveBoundsWhenMaximized,
-      );
-    } on Object {
-      // The next move or resize saves again.
+      while (_pending && !_disposed) {
+        _pending = false;
+        try {
+          await _saveCurrent();
+        } on Object {
+          // A failed save must not surface as an unhandled window event.
+        }
+      }
+    } finally {
+      _saving = false;
     }
   }
 
-  Future<void> _saveCurrent({
-    bool? maximizedOverride,
-    bool preserveBoundsWhenMaximized = false,
-  }) async {
-    final isMaximized = maximizedOverride ?? await windowManager.isMaximized();
-    if (isMaximized && preserveBoundsWhenMaximized) {
+  Future<void> _saveCurrent() async {
+    if (windowManager.isMinimized) return;
+    // A restore event can mean either unminimize or unmaximize.
+    if (windowManager.isMaximized) {
       // Keep the restored (normal) bounds so un-maximizing after a restart
       // returns to them. Without earlier bounds, use a centered default
       // rather than the maximized size.
       final previous = await store.load() ?? await _defaultNormalPlacement();
-      if (previous != null) {
-        await store.save(
-          PersistedWindowState(
-            x: previous.x,
-            y: previous.y,
-            width: previous.width,
-            height: previous.height,
-            isMaximized: true,
-          ),
-        );
-        return;
-      }
+      if (previous == null || _disposed) return;
+      await store.save(
+        PersistedWindowState(
+          x: previous.x,
+          y: previous.y,
+          width: previous.width,
+          height: previous.height,
+          isMaximized: true,
+        ),
+      );
+      return;
     }
-    final position = await windowManager.getPosition();
-    final size = await windowManager.getSize();
+    final bounds = windowManager.bounds;
+    if (bounds.isEmpty) return;
     await store.save(
       PersistedWindowState(
-        x: position.dx,
-        y: position.dy,
-        width: size.width,
-        height: size.height,
-        isMaximized: isMaximized,
+        x: bounds.left,
+        y: bounds.top,
+        width: bounds.width,
+        height: bounds.height,
+        isMaximized: false,
       ),
     );
   }
