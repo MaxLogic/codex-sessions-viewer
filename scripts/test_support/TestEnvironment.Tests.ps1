@@ -102,6 +102,27 @@ BeforeAll {
     $script:context = New-TestEnvironment
 }
 Describe 'Shared PowerShell test profile boundary' {
+    It 'reuses pre-resolved packages for approved Flutter test commands' {
+        $app = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../app'))
+        $flutter = Join-Path $script:context.Root 'flutter.bat'
+        Set-Content -LiteralPath $flutter -Value '@echo %*' -Encoding Ascii
+        $savedPath = $env:PATH
+        try {
+            $env:PATH = $script:context.Root + ';' + $savedPath
+            Invoke-TestProcess $script:context $flutter @('test') -WorkingDirectory $app |
+                Should -BeExactly 'test --no-pub'
+            Invoke-TestProcess $script:context $flutter @('test', 'integration_test') -WorkingDirectory $app |
+                Should -BeExactly 'test integration_test --no-pub'
+            $target = 'test/commands/windows_command_line_test.dart'
+            Invoke-TestProcess $script:context $flutter @('test', '--machine', $target) -WorkingDirectory $app |
+                Should -BeExactly "test --machine $target --no-pub"
+            { Invoke-TestProcess $script:context $flutter @('test', '--unlisted') -WorkingDirectory $app } |
+                Should -Throw '*rejected executable/arguments*'
+        } finally {
+            $env:PATH = $savedPath
+        }
+    }
+
     It 'passes <Kind> PUB_CACHE safely to a native child' -ForEach @(
         @{ Kind = 'absent' }, @{ Kind = 'empty' }, @{ Kind = 'absolute' }
     ) {

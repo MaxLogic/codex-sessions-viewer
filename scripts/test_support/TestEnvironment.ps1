@@ -447,6 +447,13 @@ function Invoke-TestProcess {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Context, [Parameter(Mandatory)][string] $FilePath, [string[]] $ArgumentList = @(), [hashtable] $Environment = @{}, [string] $WorkingDirectory = $Context.Root)
     $variables = Assert-TestLaunch -Context $Context -FilePath $FilePath -ArgumentList $ArgumentList -Environment $Environment -WorkingDirectory $WorkingDirectory
+    # Both Flutter test lanes run pub get before isolation. Resolving again
+    # here can point the checkout's package_config at a disposable profile.
+    # Apply the fixed flag only after validating the exact caller arguments.
+    if ($ArgumentList.Count -gt 0 -and $ArgumentList[0] -eq 'test' -and
+        [IO.Path]::GetFileNameWithoutExtension($FilePath) -eq 'flutter') {
+        $ArgumentList += '--no-pub'
+    }
     $childContext = [pscustomobject]@{ Root=$Context.Root; Keys=$Context.Keys; Original=$Context.Original; Variables=$variables }
     Invoke-TestEnvironment -Context $childContext -Body {
         Push-Location -LiteralPath $WorkingDirectory
