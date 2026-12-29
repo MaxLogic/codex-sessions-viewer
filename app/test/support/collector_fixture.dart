@@ -107,9 +107,24 @@ Future<ProcessResult> _run(
     })().timeout(const Duration(seconds: 15));
   } on TimeoutException {
     process.kill();
-    await process.exitCode.timeout(const Duration(seconds: 3));
-    throw StateError('Fixture command timed out: $executable $arguments');
+    return failTimedOutFixtureCommand(
+      '$executable $arguments',
+      process.exitCode,
+    );
   }
+}
+
+// Keep the guard command in the error even when the child fails to exit.
+Future<Never> failTimedOutFixtureCommand(
+  String command,
+  Future<int> exitCode,
+) async {
+  final message = 'Fixture command timed out: $command';
+  await exitCode.timeout(
+    const Duration(seconds: 3),
+    onTimeout: () => throw StateError('$message (did not exit after kill)'),
+  );
+  throw StateError(message);
 }
 
 typedef _FixtureProcess = ({int pid, bool resident});
