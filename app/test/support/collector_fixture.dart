@@ -24,7 +24,14 @@ Future<void> deleteCollectorFixture(Directory root) async {
   if (!p.equals(path, p.normalize(await root.resolveSymbolicLinks()))) {
     throw StateError('Unexpected fixture root link: $path');
   }
-  var files = await root.list(recursive: true, followLinks: false).toList();
+  // Dart can create long fixture paths but Win32 enumeration still fails
+  // once the directory plus \* reaches MAX_PATH. Use the extended spelling
+  // only for local filesystem operations, after validating the original root.
+  final prefix = Platform.isWindows && RegExp(r'^[A-Za-z]:\\').hasMatch(path)
+      ? r'\\?\'
+      : '';
+  final tree = Directory('$prefix$path');
+  var files = await tree.list(recursive: true, followLinks: false).toList();
   if (files.any((file) => file is Link)) {
     throw StateError('Unexpected fixture link.');
   }
@@ -39,7 +46,7 @@ Future<void> deleteCollectorFixture(Directory root) async {
         'resident',
         'stop',
         '--db',
-        file.path.substring(0, file.path.length - suffix.length),
+        file.path.substring(prefix.length, file.path.length - suffix.length),
       ]);
       if (result.exitCode != 0) {
         throw StateError('Fixture resident stop failed: ${result.stderr}');
@@ -53,7 +60,7 @@ Future<void> deleteCollectorFixture(Directory root) async {
   if (remaining.isNotEmpty) {
     throw StateError('Collector fixture leaked processes: $remaining');
   }
-  files = await root.list(recursive: true, followLinks: false).toList();
+  files = await tree.list(recursive: true, followLinks: false).toList();
   if (files.any((file) => file is Link)) {
     throw StateError('Unexpected fixture link.');
   }
@@ -74,7 +81,7 @@ Future<void> deleteCollectorFixture(Directory root) async {
       );
     }
   }
-  await root.delete(recursive: true);
+  await tree.delete(recursive: true);
   if (await root.exists()) {
     throw StateError('Collector fixture survived deletion: $path');
   }

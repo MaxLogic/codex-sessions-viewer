@@ -12,6 +12,19 @@ import 'package:sqlite3/sqlite3.dart';
 import 'collector_fixture.dart';
 
 void main() {
+  test('fixture teardown checks and removes deep transcript trees', () async {
+    final root = await Directory.systemTemp.createTemp('csv_deep_');
+    final nested = Directory(
+      '${root.path}/${'a' * 110}/${'b' * 110}/subagents',
+    );
+    await nested.create(recursive: true);
+    final file = File('${nested.path}/agent.jsonl');
+    await file.writeAsString('{}');
+    expect(nested.absolute.path.length, greaterThan(260));
+    await deleteCollectorFixture(root);
+    expect(root.existsSync(), isFalse);
+  });
+
   test(
     'fixture guard reports an open SQLite handle before deleting files',
     () async {
