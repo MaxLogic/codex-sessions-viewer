@@ -849,8 +849,8 @@ pub fn apply_session_batch_with_checkpoints(
                 ..
             } = unit;
             check_parser_version(conn, &snapshot.harness)?;
-            // Only a direct scan supplies parser options. Neither an imported
-            // record nor a hub upload can assert that it reparsed the file.
+            // Direct scans supply parser options. Imported snapshots must
+            // distinguish complete reparses from incomplete replays.
             if parse_options_hash.is_none() && redundant_replay(conn, &id, &snapshot, &candidates)?
             {
                 return Ok(());
@@ -970,11 +970,11 @@ fn redundant_replay(
     // With no native ID the computed key can differ from the stored one.
     // Otherwise limit the lookup to the indexed keys this write can replace.
     let mut stmt = conn.prepare_cached(if anonymous {
-        "select source_file_path, modified_utc from sessions
+        "select source_file_path, modified_utc, id, parser_version from sessions
          where harness=?1 and source_type=?2 and file_size=?3
            and (message_count > ?4 or id <> ?5)"
     } else {
-        "select source_file_path, modified_utc from sessions
+        "select source_file_path, modified_utc, id, parser_version from sessions
          where harness=?1 and source_type=?2 and file_size=?3
            and message_count > ?4 and id in (select value from json_each(?5))"
     })?;
@@ -992,6 +992,19 @@ fn redundant_replay(
     ])?;
     let sensitive = physical_paths_are_case_sensitive(source_type(snapshot));
     while let Some(row) = rows.next()? {
+        let stored_version = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
+        let parser = &snapshot.session;
+        // A missing ID cannot establish a different owner for the same file.
+        // A scanner count must cover the whole array even on parser upgrades.
+        let complete = match parser.parsed_message_count {
+            Some(count) => {
+                count == snapshot.messages.len() as i64 && parser.parser_version >= stored_version
+            }
+            None => parser.parser_version > stored_version,
+        };
+        if complete && (!anonymous || row.get::<_, String>(2)? == id) {
+            continue;
+        }
         let stored_path: String = row.get(0)?;
         let timestamp: Option<String> = row.get(1)?;
         if normalize_identity_path(&stored_path, sensitive)

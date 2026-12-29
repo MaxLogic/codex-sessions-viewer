@@ -152,6 +152,9 @@ pub struct SessionRecord {
     #[serde(default)]
     pub usage: UsageRecord,
     pub parser_version: i64,
+    /// Full message count recorded by a local scan, carried on hub delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parsed_message_count: Option<i64>,
 }
 
 /// Token buckets. `total_tokens` is the reported total, if the source
@@ -634,6 +637,7 @@ pub fn codex_snapshot(
             models: parsed.model_ids.clone(),
             usage: parsed.usage.into(),
             parser_version: PARSER_VERSION,
+            parsed_message_count: None,
         },
         messages: parsed.messages.iter().map(MessageRecord::from).collect(),
         tool_calls: parsed.tool_calls.iter().map(ToolCallRecord::from).collect(),

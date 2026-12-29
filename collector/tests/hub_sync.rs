@@ -1490,6 +1490,61 @@ fn session_count(hub: &Hub, machine: &str) -> usize {
 }
 
 #[test]
+fn authoritative_reparses_reach_the_hub_even_when_the_file_is_unchanged() {
+    let temp = TempDir::new("reparse_sync");
+    let hub = start(&temp);
+    let db = paired_database(&temp, &hub.url);
+    let store = Store::open(&db, OwnerMode::Standalone).unwrap();
+    let mut snapshot = sample_snapshot("reparse");
+    snapshot.tool_calls.clear();
+    for index in 1..3 {
+        let mut message = snapshot.messages[0].clone();
+        message.index = index;
+        snapshot.messages.push(message);
+    }
+    let mut observed = Vec::new();
+    for (version, count) in [(4, 3), (5, 1), (5, 0)] {
+        snapshot.session.parser_version = version;
+        snapshot.messages.truncate(count);
+        codex_sessions_collector::store::writer::apply_session_batch_with_checkpoints(
+            &store.conn,
+            vec![snapshot.clone()],
+            Default::default(),
+            Some(codex_sessions_collector::codex::parser::ParserOptions::default().into()),
+        )
+        .unwrap();
+        hub_client::sync(&db, OwnerMode::Standalone, &hub.url, MACHINE_A_TOKEN).unwrap();
+        observed.push((
+            hub_rows(&temp, "select count(*) from sessions"),
+            hub_rows(&temp, "select parser_version from sessions"),
+            hub_rows(&temp, "select count(*) from messages"),
+        ));
+    }
+    assert_eq!(observed, [(1, 4, 3), (1, 5, 1), (1, 5, 0)]);
+}
+
+#[test]
+fn incomplete_upgrade_replay_does_not_override_the_declared_message_count() {
+    let temp = TempDir::new("parsed_count");
+    let store = Store::open(&temp.path().join("local.sqlite"), OwnerMode::Standalone).unwrap();
+    let mut wire = record("counted");
+    for (version, declared, expected) in [(4, None, 1), (5, Some(1), 1), (5, None, 0)] {
+        wire["record"]["session"]["parser_version"] = json!(version);
+        wire["record"]["session"]["parsed_message_count"] = json!(declared);
+        if version > 4 {
+            wire["record"]["messages"] = json!([]);
+        }
+        let parsed = codex_sessions_collector::contract::parse_line(&wire.to_string()).unwrap();
+        store.apply(vec![parsed]).unwrap();
+        let actual: i64 = store
+            .conn
+            .query_row("select count(*) from messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
 fn same_revision_replays_preserve_local_and_hub_messages() {
     let temp = TempDir::new("revision_replay");
     let hub = start(&temp);

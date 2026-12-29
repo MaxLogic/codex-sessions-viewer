@@ -33,6 +33,16 @@ remain v1 rather than acquiring guessed provenance. Newly queued external v1
 snapshots and other record kinds also retain their accepted envelope version;
 typed parsing continues to ignore unknown optional fields.
 
+For the same harness, physical source, size and modification time, a shorter
+message array normally leaves the stored snapshot intact. A missing native
+session ID cannot create a second copy of that revision. Direct scans can
+replace a projection, including with zero messages. When sending a scanned
+session to the hub, the collector includes `session.parsed_message_count`
+from the stored scan. A shorter projection must match this count and use
+the same or a newer parser. For older senders without a count, only a
+strictly newer parser version can shorten the projection. A changed source
+revision continues to replace the previous one.
+
 The ingestion version is separate from schema version 29, read-only query
 contract version 2, and hub HTTP `/v1` protocol. Collector and hub peers still
 require exact schema and ingestion-version agreement at verification. A hub

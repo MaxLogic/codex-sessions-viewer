@@ -44,7 +44,8 @@ pub fn build(
                     working_directory_unc, title, summary, started_at_utc, last_message_at_utc,
                     models_used, input_tokens, output_tokens, cached_input_tokens, total_tokens,
                     coalesce(parser_version, 0), detected_project_id,
-                    cache_write_input_tokens, reasoning_output_tokens, project_hints_json, project_refined, scan_status
+                    cache_write_input_tokens, reasoning_output_tokens, project_hints_json, project_refined, scan_status,
+                    case when parse_options_hash is not null then message_count end as parsed_message_count
              from sessions
              where id = ?",
         )?
@@ -96,6 +97,7 @@ pub fn build(
                     reasoning_output_tokens: row.get(37)?
                 },
                 parser_version: row.get(34)?,
+                parsed_message_count: row.get("parsed_message_count")?,
             };
             Ok((source, session, row.get::<_, Option<i64>>(35)?, row.get::<_, Option<String>>(38)?, row.get::<_, bool>(39)?, row.get::<_, Option<String>>(40)?))
         })
