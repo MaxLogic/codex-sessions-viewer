@@ -1,19 +1,19 @@
 import 'dart:io';
 
 import 'package:codex_sessions_viewer/src/commands/resume_command_generator.dart';
-import 'package:codex_sessions_viewer/src/config/app_settings.dart';
 import 'package:codex_sessions_viewer/src/export/session_list_exporter.dart';
 import 'package:codex_sessions_viewer/src/search/message_search.dart';
 import 'package:codex_sessions_viewer/src/ui/screens/context_search_screen.dart';
 import 'package:codex_sessions_viewer/src/ui/screens/sessions_screen.dart';
 import 'package:codex_sessions_viewer/src/ui/widgets/menu_header_entry.dart';
 import 'package:codex_sessions_viewer/src/ui/widgets/session_detail_pane.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:sqlite3/sqlite3.dart';
 
 import '../helpers/test_sessions_screen.dart';
+import '../support/fixture_settings.dart';
 
 void main() {
   test('message search carries the stored harness from SQLite into results', () {
@@ -58,6 +58,7 @@ void main() {
           MaterialApp(
             home: Scaffold(
               body: TestSessionsScreen(
+                settings: fixtureDefaultSettings(),
                 initialRows: [_row('codex'), _row('claude')],
                 onSessionAction: (request) async => actions.add(request),
               ),
@@ -200,6 +201,7 @@ void main() {
         MaterialApp(
           home: Scaffold(
             body: TestSessionsScreen(
+              settings: fixtureDefaultSettings(),
               initialRows: [_row('claude', sourceFilePath: 'claude.jsonl')],
               watchSessionFile: (_) {
                 watched++;
@@ -225,9 +227,12 @@ void main() {
     'Windows and WSL commands preserve harness and reject unsupported IDs',
     () {
       final generator = ResumeCommandGenerator(
-        settings: AppSettings.defaults(),
+        settings: fixtureDefaultSettings(),
       );
-      for (final platform in ResumeSessionSourceType.values) {
+      for (final platform in [
+        ResumeSessionSourceType.windows,
+        ResumeSessionSourceType.wsl,
+      ]) {
         final result = generator.build(
           ResumeCommandSession(
             sessionId: 'same-id',
@@ -268,7 +273,7 @@ void main() {
   test(
     'list and conversation exports identify the harness and use its commands',
     () {
-      final exporter = SessionListExporter(settings: AppSettings.defaults());
+      final exporter = SessionListExporter(settings: fixtureDefaultSettings());
       final rows = [_row('codex'), _row('claude')];
       final markdown = exporter.exportMarkdown(rows);
       expect(markdown, contains('Harness: Codex'));

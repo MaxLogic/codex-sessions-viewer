@@ -1,8 +1,11 @@
 import 'dart:io';
 
 import 'package:codex_sessions_viewer/src/commands/remote_session_actions.dart';
+import 'package:codex_sessions_viewer/src/config/app_settings.dart';
+import 'package:codex_sessions_viewer/src/platform/app_locations.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqlite3/sqlite3.dart';
+
 import '../support/fixture_settings.dart';
 
 void main() {
@@ -89,4 +92,32 @@ void main() {
     expect(result.resume, isNotNull);
     expect(result.directory, r'\\wsl.localhost\Ubuntu\home\project');
   });
+
+  test(
+    'native hub actions require matching local provenance and harness',
+    () async {
+      final linux = RemoteSessionActions(
+        databaseFile: file,
+        settings: fixtureDefaultSettings().copyWith(
+          terminal: AppSettings.terminalDefaults(AppHostPlatform.linux),
+        ),
+        fileExists: (path) async => path == '/home/dev/s.jsonl',
+        directoryExists: (path) async => path == '/home/project',
+        harnessAvailable: (name, distro) async =>
+            name == 'claude' && distro == null,
+      );
+      db.execute(
+        "update history_sessions set environment='wsl', harness='claude', source_file_path='/home/dev/s.jsonl', working_directory='/home/project'",
+      );
+      expect((await linux.inspect(row)).resume, isNull);
+      db.execute("update history_sessions set environment='linux'");
+      final result = await linux.inspect(row);
+      expect(
+        result.resume?.arguments.last,
+        "cd '/home/project' && claude --resume session",
+      );
+      expect(result.directory, '/home/project');
+      expect((await actions().inspect(row)).resume, isNull);
+    },
+  );
 }

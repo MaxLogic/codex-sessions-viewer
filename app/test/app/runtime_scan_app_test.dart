@@ -1,3 +1,4 @@
+import '../support/fixture_settings.dart';
 import 'package:codex_sessions_viewer/src/ui/widgets/collector_status.dart';
 import '../support/collector_fixture.dart';
 import '../support/scripted_collector_bridge.dart';
@@ -3914,7 +3915,7 @@ void main() {
         databaseStartup: Future.value(
           DatabaseStartupResult.ready(lastAppliedSchemaVersion: 3),
         ),
-        settingsStartup: Future.value(AppSettings.defaults()),
+        settingsStartup: Future.value(fixtureDefaultSettings()),
         sessionRefresh: () async =>
             SessionsRefreshResult.scanFinished([_resumableRow('resume-row')]),
         deferInitialSessionLoad: (_) {},
@@ -3949,7 +3950,7 @@ void main() {
         databaseStartup: Future.value(
           DatabaseStartupResult.ready(lastAppliedSchemaVersion: 3),
         ),
-        settingsStartup: Future.value(AppSettings.defaults()),
+        settingsStartup: Future.value(fixtureDefaultSettings()),
         sessionRefresh: () async =>
             SessionsRefreshResult.scanFinished([_resumableRow('failed-row')]),
         deferInitialSessionLoad: (_) {},

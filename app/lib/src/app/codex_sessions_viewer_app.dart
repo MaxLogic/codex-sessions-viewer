@@ -1,3 +1,5 @@
+import '../platform/folder_launcher.dart';
+import '../platform/app_locations.dart';
 import 'package:codex_sessions_viewer/src/platform/app_environment.dart';
 import 'dart:async';
 import 'dart:io';
@@ -1030,7 +1032,27 @@ class _CodexSessionsViewerAppState extends State<CodexSessionsViewerApp> {
         _openProjects(request.row.project);
         return;
       case SessionRowAction.openPath:
-        await _openPath(payload ?? request.row.sourcePathForDisplay);
+        if (!request.row.resumeSession.sourceType.canLaunchOn(
+          AppLocations.currentPlatform,
+        )) {
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            const SnackBar(
+              content: Text('This folder belongs to a different platform.'),
+            ),
+          );
+          return;
+        }
+        try {
+          await _openPath(payload ?? request.row.sourcePathForDisplay);
+        } on Object {
+          if (mounted) {
+            ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+              const SnackBar(
+                content: Text('Could not open the session folder.'),
+              ),
+            );
+          }
+        }
         return;
       case SessionRowAction.openTerminalResume:
       case SessionRowAction.openTerminalFork:
@@ -1233,11 +1255,10 @@ class _CodexSessionsViewerAppState extends State<CodexSessionsViewerApp> {
       return;
     }
     final targetType = await FileSystemEntity.type(trimmed);
-    if (targetType == FileSystemEntityType.directory) {
-      await AppEnvironment.start('explorer.exe', [trimmed]);
-      return;
-    }
-    await AppEnvironment.start('explorer.exe', ['/select,', trimmed]);
+    await FolderLauncher.current().open(
+      trimmed,
+      reveal: targetType != FileSystemEntityType.directory,
+    );
   }
 
   var _databaseErrorAnnounced = false;

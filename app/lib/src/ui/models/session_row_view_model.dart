@@ -1,3 +1,4 @@
+import '../../commands/resume_command_generator.dart';
 import '../../usage/usage_summary.dart';
 import 'conversation_message_view_model.dart';
 import 'session_label_formatter.dart';
@@ -194,6 +195,16 @@ class SessionRowViewModel {
       sourceFilePath.isEmpty ? path : sourceFilePath;
 
   String get displayPathForDetail => displayPath.isEmpty ? path : displayPath;
+
+  ResumeCommandSession get resumeSession => ResumeCommandSession(
+    sessionId: sessionId,
+    harness: harness,
+    sourceType: ResumeSessionSourceType.values.byName(platform.name),
+    workingDirectory: switch (platform) {
+      SessionRowPlatform.linux || SessionRowPlatform.macos => workingDirectory,
+      _ => workingDirectoryForCommands,
+    },
+  );
 
   String get workingDirectoryForCommands =>
       workingDirectory.isEmpty ? displayPathForDetail : workingDirectory;

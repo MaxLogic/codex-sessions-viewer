@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:sqlite3/sqlite3.dart';
 
 import '../config/app_settings.dart';
+import '../platform/app_locations.dart';
+import 'posix_command_line.dart';
 import 'resume_command_generator.dart';
 
 class RemoteActionEligibility {
@@ -30,7 +32,10 @@ class RemoteSessionActions {
   }) : fileExists = fileExists ?? ((path) => File(path).exists()),
        directoryExists =
            directoryExists ?? ((path) => Directory(path).exists()),
-       harnessAvailable = harnessAvailable ?? _harnessAvailable;
+       harnessAvailable =
+           harnessAvailable ??
+           ((name, distro) =>
+               _harnessAvailable(name, distro, settings.terminal.platform));
 
   final File databaseFile;
   final AppSettings settings;
@@ -100,7 +105,11 @@ class RemoteSessionActions {
             caseSensitive: false,
           ).firstMatch(source)?.group(1)
         : null;
-    if (environment != 'windows' && !isWsl) {
+    final sourceType = ResumeSessionSourceType.values
+        .where((value) => value.name == environment)
+        .firstOrNull;
+    if (sourceType == null ||
+        !sourceType.canLaunchOn(settings.terminal.platform)) {
       return denied('The recorded environment is unsupported.');
     }
     if (isWsl && (distro == null || distro != settings.wsl.distro)) {
@@ -129,9 +138,7 @@ class RemoteSessionActions {
     final command = ResumeCommandGenerator(settings: settings).build(
       ResumeCommandSession(
         sessionId: local['session_id'] as String? ?? '',
-        sourceType: isWsl
-            ? ResumeSessionSourceType.wsl
-            : ResumeSessionSourceType.windows,
+        sourceType: sourceType,
         workingDirectory: directory,
         harness: harness,
       ),
@@ -146,10 +153,20 @@ class RemoteSessionActions {
     );
   }
 
-  static Future<bool> _harnessAvailable(String harness, String? distro) async {
+  static Future<bool> _harnessAvailable(
+    String harness,
+    String? distro,
+    AppHostPlatform host,
+  ) async {
     try {
       final result =
-          await (distro == null
+          await (host == AppHostPlatform.linux
+                  ? AppEnvironment.run(loginShell, [
+                      '-l',
+                      '-c',
+                      'command -v $harness',
+                    ])
+                  : distro == null
                   ? AppEnvironment.run('where.exe', [harness])
                   : AppEnvironment.run('wsl.exe', [
                       '-d',

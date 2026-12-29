@@ -279,6 +279,7 @@ class AppSettings {
         ? 'assets'
         : locations.assetsDirectory.path;
     return _defaults.copyWith(
+      terminal: terminalDefaults(AppLocations.currentPlatform),
       paths: PathSettings(
         windowsCodexPath: session.windowsCodexPath,
         wslCodexUncPath: session.wslCodexUncPath,
@@ -422,6 +423,28 @@ class AppSettings {
       maxLogSizeMb: 10,
     ),
   );
+
+  static TerminalSettings terminalDefaults(AppHostPlatform host) {
+    final windows = _defaults.terminal;
+    return TerminalSettings(
+      host: host,
+      defaultTerminal: host == AppHostPlatform.linux
+          ? 'x-terminal-emulator'
+          : windows.defaultTerminal,
+      profiles: Map.unmodifiable({
+        ...windows.profiles,
+        if (host == AppHostPlatform.linux)
+          for (final name in [
+            'x-terminal-emulator',
+            'gnome-terminal',
+            'konsole',
+            'alacritty',
+            'kitty',
+          ])
+            name: TerminalProfileSettings(enabled: true, exe: name),
+      }),
+    );
+  }
 
   factory AppSettings.fromTomlMap(Map<String, dynamic> map) {
     final defaults = AppSettings.defaults();
@@ -1121,10 +1144,14 @@ class WindowPlacementSettings {
 
 class TerminalSettings {
   const TerminalSettings({
+    this.host,
     required this.defaultTerminal,
     required this.profiles,
   });
 
+  // Host capability comes from the process or a test fixture, never from TOML.
+  final AppHostPlatform? host;
+  AppHostPlatform get platform => host ?? AppLocations.currentPlatform;
   final String defaultTerminal;
   final Map<String, TerminalProfileSettings> profiles;
 
@@ -1158,6 +1185,7 @@ class TerminalSettings {
       );
     }
     return TerminalSettings(
+      host: defaults.host,
       defaultTerminal: defaultTerminal,
       profiles: Map.unmodifiable(profiles),
     );

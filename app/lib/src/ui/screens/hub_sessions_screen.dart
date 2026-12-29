@@ -1,3 +1,4 @@
+import '../../platform/folder_launcher.dart';
 import 'package:codex_sessions_viewer/src/platform/app_environment.dart';
 import 'dart:async';
 import 'dart:io';
@@ -594,9 +595,8 @@ class _HubSessionsScreenState extends State<HubSessionsScreen> {
                                             'The mapped directory no longer exists.',
                                           );
                                         }
-                                        await AppEnvironment.start(
-                                          'explorer.exe',
-                                          [path],
+                                        await FolderLauncher.current().open(
+                                          path,
                                         );
                                       }),
                                 child: const Text('Open local directory'),

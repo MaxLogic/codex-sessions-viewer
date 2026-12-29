@@ -1,14 +1,71 @@
-import 'package:codex_sessions_viewer/src/ui/screens/sessions_screen.dart';
 import 'dart:async';
 
 import 'package:codex_sessions_viewer/src/config/app_settings.dart';
+import 'package:codex_sessions_viewer/src/platform/app_locations.dart';
 import 'package:codex_sessions_viewer/src/ui/models/conversation_message_view_model.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:codex_sessions_viewer/src/ui/screens/sessions_screen.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../helpers/test_sessions_screen.dart';
+import '../support/fixture_settings.dart';
 
 void main() {
+  testWidgets(
+    'Linux launches native sessions and keeps copied WSL commands copyable only',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(5000, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final actions = <SessionActionRequest>[];
+      final settings = fixtureDefaultSettings().copyWith(
+        terminal: AppSettings.terminalDefaults(AppHostPlatform.linux),
+      );
+      for (final platform in [
+        SessionRowPlatform.linux,
+        SessionRowPlatform.wsl,
+      ]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: TestSessionsScreen(
+                key: ValueKey(platform),
+                settings: settings,
+                initialRows: [
+                  _row(
+                    sessionId: 'native',
+                    platform: platform,
+                    workingDirectory: '/home/dev',
+                  ),
+                ],
+                onSessionAction: (request) async => actions.add(request),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        if (platform == SessionRowPlatform.linux) {
+          await tester.tap(
+            find.bySemanticsLabel('Open terminal and resume for Parser cache'),
+          );
+          await tester.pumpAndSettle();
+          expect(
+            actions.single.launchSpec?.arguments.last,
+            "cd '/home/dev' && codex resume native",
+          );
+        } else {
+          await tester.tap(
+            find.bySemanticsLabel('More actions for Parser cache'),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Copy plain resume command'));
+          await tester.pumpAndSettle();
+          expect(actions.last.payload, 'codex resume native');
+          expect(actions.last.launchSpec, isNull);
+        }
+      }
+    },
+  );
+
   testWidgets('row action menu invokes callbacks with generated payloads', (
     tester,
   ) async {
@@ -19,6 +76,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: TestSessionsScreen(
+            settings: fixtureDefaultSettings(),
             initialRows: [_row(sessionId: 'abc123')],
             onSessionAction: (request) async {
               actions.add(request);
@@ -67,6 +125,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: TestSessionsScreen(
+            settings: fixtureDefaultSettings(),
             initialRows: [_row(sessionId: 'abc123')],
             onSessionAction: (request) async {
               actions.add(request);
@@ -130,7 +189,10 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
-          body: TestSessionsScreen(initialRows: [_row(sessionId: 'abc123')]),
+          body: TestSessionsScreen(
+            settings: fixtureDefaultSettings(),
+            initialRows: [_row(sessionId: 'abc123')],
+          ),
         ),
       ),
     );
@@ -155,7 +217,10 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
-          body: TestSessionsScreen(initialRows: [_row(sessionId: 'abc123')]),
+          body: TestSessionsScreen(
+            settings: fixtureDefaultSettings(),
+            initialRows: [_row(sessionId: 'abc123')],
+          ),
         ),
       ),
     );
@@ -176,6 +241,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: TestSessionsScreen(
+            settings: fixtureDefaultSettings(),
             initialRows: [
               _row(
                 sessionId: 'abc123',
@@ -206,6 +272,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: TestSessionsScreen(
+            settings: fixtureDefaultSettings(),
             initialRows: [
               _row(
                 sessionId: 'abc123',
@@ -242,6 +309,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: TestSessionsScreen(
+            settings: fixtureDefaultSettings(),
             initialRows: [
               _row(
                 sessionId: 'abc123',
@@ -273,6 +341,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: TestSessionsScreen(
+            settings: fixtureDefaultSettings(),
             initialRows: [_row(sessionId: 'abc123')],
             onSessionAction: (request) async {
               actions.add(request);
@@ -301,6 +370,7 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: TestSessionsScreen(
+          settings: fixtureDefaultSettings(),
           initialRows: [_row(sessionId: '')],
           onSessionAction: (request) async {
             actions.add(request);
@@ -334,7 +404,7 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: TestSessionsScreen(
-          settings: AppSettings.defaults().copyWith(
+          settings: fixtureDefaultSettings().copyWith(
             wsl: const WslSettings(
               distro: 'Debian',
               linuxHome: '/home/pawel',
@@ -370,6 +440,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: TestSessionsScreen(
+            settings: fixtureDefaultSettings(),
             initialRows: [_row(sessionId: 'abc123')],
             onSessionAction: (request) async {
               actions.add(request);
@@ -430,7 +501,10 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
-          body: TestSessionsScreen(initialRows: [_row(sessionId: 'abc123')]),
+          body: TestSessionsScreen(
+            settings: fixtureDefaultSettings(),
+            initialRows: [_row(sessionId: 'abc123')],
+          ),
         ),
       ),
     );
@@ -457,7 +531,10 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
-            body: TestSessionsScreen(initialRows: [_row(sessionId: 'abc123')]),
+            body: TestSessionsScreen(
+              settings: fixtureDefaultSettings(),
+              initialRows: [_row(sessionId: 'abc123')],
+            ),
           ),
         ),
       );
@@ -503,6 +580,7 @@ void main() {
         MaterialApp(
           home: Scaffold(
             body: TestSessionsScreen(
+              settings: fixtureDefaultSettings(),
               initialRows: [
                 _row(
                   sessionId: 'abc123',
@@ -545,6 +623,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: TestSessionsScreen(
+            settings: fixtureDefaultSettings(),
             initialRows: [
               _row(
                 sessionId: 'abc123',
@@ -581,6 +660,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: TestSessionsScreen(
+            settings: fixtureDefaultSettings(),
             initialRows: [
               _row(
                 sessionId: 'abc123',
@@ -627,6 +707,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: TestSessionsScreen(
+            settings: fixtureDefaultSettings(),
             initialRows: [
               _row(
                 sessionId: 'abc123',
@@ -670,6 +751,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: TestSessionsScreen(
+            settings: fixtureDefaultSettings(),
             initialRows: [
               _row(
                 sessionId: 'abc123',
@@ -729,6 +811,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: TestSessionsScreen(
+            settings: fixtureDefaultSettings(),
             initialRows: [_row(sessionId: 'abc123')],
             onSessionAction: (request) async => actions.add(request),
           ),
@@ -763,6 +846,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: TestSessionsScreen(
+            settings: fixtureDefaultSettings(),
             initialRows: [_row(sessionId: 'abc123')],
             onSessionAction: (request) async => actions.add(request),
             onReloadSessionDetailFromSource: (id) async {

@@ -115,7 +115,7 @@ void main() {
 
   for (final platform in [SessionRowPlatform.macos, SessionRowPlatform.linux]) {
     test(
-      'native ${platform.name} export guards Markdown CSV and isolate formatting',
+      'native ${platform.name} export uses POSIX syntax in Markdown CSV and isolate formatting',
       () async {
         final settings = fixtureDefaultSettings();
         final exporter = SessionListExporter(settings: settings);
@@ -133,9 +133,13 @@ void main() {
         for (final output in outputs) {
           expect(
             output,
-            contains('Resume is unavailable for this source platform.'),
+            contains(
+              "cd '/home/native/project' && codex resume native-session",
+            ),
           );
-          expect(output, isNot(contains('codex resume native-session')));
+          if (output != outputs[1]) {
+            expect(output, contains('```bash'));
+          }
           expect(output, isNot(contains('wsl.exe')));
           expect(output, isNot(contains('```powershell')));
         }

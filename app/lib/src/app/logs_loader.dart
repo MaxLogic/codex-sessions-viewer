@@ -1,3 +1,4 @@
+import '../platform/folder_launcher.dart';
 import 'package:codex_sessions_viewer/src/platform/app_environment.dart';
 import 'dart:async';
 import 'dart:io';
@@ -79,7 +80,7 @@ class _LogsLoaderState extends State<LogsLoader> {
       _notify('The log file has not been created yet: ${file.path}');
       return;
     }
-    await AppEnvironment.start('explorer.exe', ['/select,', file.path]);
+    await _openFolder(file.path, reveal: true);
   }
 
   Future<void> _openLogsFolder() async {
@@ -88,7 +89,15 @@ class _LogsLoaderState extends State<LogsLoader> {
       _notify('The logs folder does not exist yet: ${folder.path}');
       return;
     }
-    await AppEnvironment.start('explorer.exe', [folder.path]);
+    await _openFolder(folder.path);
+  }
+
+  Future<void> _openFolder(String path, {bool reveal = false}) async {
+    try {
+      await FolderLauncher.current().open(path, reveal: reveal);
+    } on Object {
+      if (mounted) _notify('Could not open the logs folder.');
+    }
   }
 
   Future<void> _clearOldLogs() async {
