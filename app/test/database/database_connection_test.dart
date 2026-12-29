@@ -16,17 +16,34 @@ void main() {
   late Directory tempDir;
   late File dbFile;
 
-  // Plain `dart` loads native assets but never builds them. `dart run` builds
-  // sqlite3 once here; concurrent actors cannot share that build step, since
-  // Windows refuses to replace the library while another actor has it loaded.
+  // Dart 3.14 stages the native libraries in a temporary directory owned by
+  // `dart run`. Keep that process alive while the plain Dart actors share its
+  // asset map. Concurrent builds can replace a DLL another actor is using.
   setUpAll(() async {
     final warmUp = await startTestProcess(_dartExecutable(), [
       'run',
       _actorHelper(),
+      'prepare',
     ], workingDirectory: Directory.current.path);
-    unawaited(warmUp.stdout.drain<void>());
-    unawaited(warmUp.stderr.drain<void>());
-    await warmUp.exitCode.timeout(const Duration(minutes: 5));
+    final errors = warmUp.stderr.transform(utf8.decoder).join();
+    addTearDown(() async {
+      await warmUp.stdin.close();
+      await warmUp.exitCode.timeout(
+        const Duration(seconds: 10),
+        onTimeout: () {
+          warmUp.kill();
+          return -1;
+        },
+      );
+    });
+    final ready = await warmUp.stdout
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .contains('assets ready')
+        .timeout(const Duration(minutes: 5));
+    if (!ready) {
+      fail('Cannot prepare database actor assets: ${await errors}');
+    }
   });
 
   setUp(() async {
@@ -384,11 +401,13 @@ String _dartExecutable() {
 
 class _ActorProcess {
   _ActorProcess(this.process)
-    : _lines = StreamIterator(
+    : _errors = process.stderr.transform(utf8.decoder).join(),
+      _lines = StreamIterator(
         process.stdout.transform(utf8.decoder).transform(const LineSplitter()),
       );
 
   final Process process;
+  final Future<String> _errors;
   final StreamIterator<String> _lines;
 
   Future<String> nextOutputLine() async {
@@ -396,8 +415,9 @@ class _ActorProcess {
       const Duration(seconds: 30),
     );
     if (!hasLine) {
-      final error = await process.stderr.transform(utf8.decoder).join();
-      throw StateError('Database actor exited without output. $error');
+      throw StateError(
+        'Database actor exited without output. ${await _errors}',
+      );
     }
     return _lines.current;
   }

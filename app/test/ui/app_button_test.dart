@@ -48,7 +48,14 @@ void main() {
     final taps = await pump(tester, showIcons: true, showText: false);
     expect(find.text('Refresh'), findsNothing);
     expect(find.byIcon(Icons.refresh), findsOneWidget);
-    expect(find.byTooltip('Refresh'), findsOneWidget);
+    final tooltip = tester.widget<Tooltip>(
+      find.ancestor(
+        of: find.byIcon(Icons.refresh),
+        matching: find.byType(Tooltip),
+      ),
+    );
+    expect(tooltip.message, 'Refresh');
+    expect(tooltip.excludeFromSemantics, isTrue);
     expect(
       tester.getSemantics(find.byType(OutlinedButton)),
       matchesSemantics(
