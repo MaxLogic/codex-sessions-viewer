@@ -45,13 +45,45 @@ fn nested_notify_reports_registration_and_broken_links_without_migration() {
         "--previous-notify",
         missing.to_string()
     ]);
-    for (argv, depth, broken, registered) in [
+    let mut cases = vec![
         (managed.clone(), 0, false, true),
         (wrap(&managed), 1, false, true),
         (wrap(&wrap(&managed)), 2, false, true),
         (wrap(&broken), 1, true, true),
         (wrap(&missing), 1, true, false),
-    ] {
+        (
+            json!(["relative", "--previous-notify", "{"]),
+            0,
+            false,
+            false,
+        ),
+        (
+            json!([
+                "//server/share/remote",
+                "--previous-notify",
+                managed.to_string(),
+                "--previous-notify",
+                managed.to_string()
+            ]),
+            0,
+            false,
+            false,
+        ),
+    ];
+    if cfg!(windows) {
+        cases.push((
+            json!([
+                wrapper.with_extension(""),
+                "turn-ended",
+                "--previous-notify",
+                managed.to_string()
+            ]),
+            0,
+            false,
+            true,
+        ));
+    }
+    for (argv, depth, broken, registered) in cases {
         let before = format!("# leave intact\nnotify = {argv}\n");
         std::fs::write(&config, &before).unwrap();
         let out = collector()
@@ -74,6 +106,7 @@ fn nested_notify_reports_registration_and_broken_links_without_migration() {
         let detail = cfg["hook_detail"].as_str().unwrap();
         assert_eq!(detail.matches("codex-computer-use.exe").count(), depth);
         assert_eq!(detail.contains("gone.exe (missing)"), broken, "{detail}");
+        assert_eq!(detail.contains("(missing)"), broken, "{detail}");
         assert!(!report.to_string().contains("private-argument"));
         assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
         assert!(!config.with_file_name("hooks.json").exists());

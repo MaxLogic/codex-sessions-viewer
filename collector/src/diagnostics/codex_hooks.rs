@@ -452,10 +452,14 @@ pub(super) fn legacy_notify(o: &Options) -> Option<(bool, String)> {
         };
         // Relative commands depend on the launching harness's working
         // directory and PATH. Never probe a configured network share.
-        if Path::new(exe).is_absolute()
+        let path = Path::new(exe);
+        if path.is_absolute()
             && !exe.starts_with(r"\\")
             && !exe.starts_with("//")
-            && !Path::new(exe).is_file()
+            && !path.is_file()
+            && !(cfg!(windows)
+                && path.extension().is_none()
+                && path.with_extension("exe").is_file())
         {
             label.push_str(" (missing)");
         }
