@@ -14,7 +14,7 @@ use crate::codex::scanner::{ScanCounts, parse_error_status};
 use crate::codex::{CollectReport, gated};
 use crate::contract::{ProjectHint, SessionSnapshot, Source, SourceStatus};
 use crate::path_mapping::{
-    PathMapper, canonical_scan_path, is_path_under_root, normalize_path_key,
+    PathMapper, canonical_scan_path, is_path_under_root, normalize_path_key, physical_path_tag_eq,
 };
 use crate::store::projects::resolve_windows_project;
 use crate::store::writer::CachedSource;
@@ -23,7 +23,7 @@ use crate::store::{ApplySummary, Store, StoreResult, writer};
 use crate::resume::{Resume, SessionDelta};
 use crate::store::checkpoints;
 use parser::{
-    CLAUDE_PARSER_VERSION, ClaudeOptions, ClaudeTranscript, HARNESS, parse_transcript_with,
+    CLAUDE_PARSER_VERSION, ClaudeOptions, ClaudeTranscript, HARNESS, parse_transcript_from,
 };
 
 pub const FLUSH_SESSIONS: usize = 32;
@@ -46,7 +46,7 @@ pub fn default_root() -> Option<ClaudeRoot> {
     })
 }
 
-fn jsonl_files(folder: &Path) -> Vec<PathBuf> {
+fn jsonl_files(folder: &Path, source_type: SourceType) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -54,7 +54,11 @@ fn jsonl_files(folder: &Path) -> Vec<PathBuf> {
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| physical_path_tag_eq(source_type, ext, "jsonl"))
+        })
         .collect();
     files.sort();
     files
@@ -62,7 +66,7 @@ fn jsonl_files(folder: &Path) -> Vec<PathBuf> {
 
 /// Main transcripts `<root>/<project>/<session>.jsonl` and subagent
 /// transcripts `<root>/<project>/<session>/subagents/*.jsonl`.
-pub fn discover(root: &Path) -> Vec<PathBuf> {
+fn discover(root: &Path, source_type: SourceType) -> Vec<PathBuf> {
     let Ok(projects) = std::fs::read_dir(root) else {
         return Vec::new();
     };
@@ -74,7 +78,7 @@ pub fn discover(root: &Path) -> Vec<PathBuf> {
         .collect();
     project_folders.sort();
     for project in project_folders {
-        files.extend(jsonl_files(&project));
+        files.extend(jsonl_files(&project, source_type));
         if let Ok(children) = std::fs::read_dir(&project) {
             let mut sessions: Vec<PathBuf> = children
                 .filter_map(Result::ok)
@@ -84,7 +88,7 @@ pub fn discover(root: &Path) -> Vec<PathBuf> {
                 .collect();
             sessions.sort();
             for subagents in sessions {
-                files.extend(jsonl_files(&subagents));
+                files.extend(jsonl_files(&subagents, source_type));
             }
         }
     }
@@ -92,9 +96,11 @@ pub fn discover(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Subagent transcripts that belong to the main transcript `path`.
-pub fn subagent_files(path: &Path) -> Vec<PathBuf> {
+fn subagent_files(path: &Path, source_type: SourceType) -> Vec<PathBuf> {
     match (path.parent(), path.file_stem()) {
-        (Some(folder), Some(stem)) => jsonl_files(&folder.join(stem).join("subagents")),
+        (Some(folder), Some(stem)) => {
+            jsonl_files(&folder.join(stem).join("subagents"), source_type)
+        }
         _ => Vec::new(),
     }
 }
@@ -292,7 +298,7 @@ pub fn collect_coordinated(
         }
         counts.directories_scanned += 1;
         scanned_roots.push(root.path.clone());
-        for file in discover(Path::new(&root.path)) {
+        for file in discover(Path::new(&root.path), root.source_type) {
             let path = file.to_string_lossy().into_owned();
             counts.files_found += 1;
             found.insert(canonical_scan_path(&path));
@@ -352,7 +358,7 @@ pub fn collect_coordinated(
                         _ => None,
                     };
                     let mut phases = crate::timing::Phases::start();
-                    let result = parse_transcript_with(&path, &parser_options, resume);
+                    let result = parse_transcript_from(&path, source_type, &parser_options, resume);
                     if let Ok(parsed) = &result {
                         phases.mark(&format!("parse {:?}", parsed.outcome));
                     }
@@ -529,7 +535,7 @@ pub fn collect_file(
     let _lease = crate::store::write_lease::WriteLease::acquire(&store.conn)?;
     let holds = crate::store::write_budget::WriteHoldScope::start();
     let mut files = vec![path.to_path_buf()];
-    files.extend(subagent_files(path));
+    files.extend(subagent_files(path, source_type));
     let mut counts = ScanCounts::default();
     let mut statuses = Vec::new();
     let mut errors = Vec::new();
@@ -548,7 +554,7 @@ pub fn collect_file(
             Resume::From(cp) => Some(crate::resume::ResumeReceipt::from(cp)),
             _ => None,
         };
-        match parse_transcript_with(&file, options, resume) {
+        match parse_transcript_from(&file, source_type, options, resume) {
             Ok(parsed) => {
                 phases.mark(&format!("parse {:?}", parsed.outcome));
                 let transcript = &parsed.success;
@@ -631,8 +637,9 @@ fn apply_parsed_batch(
         }
         let path = source.path;
         let source_type = SourceType::from_wire(&source.environment).unwrap_or(SourceType::Windows);
-        let parsed = parse_transcript_with(
+        let parsed = parse_transcript_from(
             &path,
+            source_type,
             options,
             Resume::Fresh(crate::resume::ResumePolicy::current()),
         )

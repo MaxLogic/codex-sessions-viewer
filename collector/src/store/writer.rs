@@ -23,7 +23,7 @@ use crate::dart::{DartDateTime, compare_utf16, to_lower, trim};
 use crate::hub_client;
 use crate::path_mapping::{
     HOST_PATHS_ARE_CASE_SENSITIVE, canonical_scan_path, normalize_identity_path,
-    normalize_windows_path,
+    normalize_windows_path, physical_paths_are_case_sensitive,
 };
 use crate::resume::{CheckpointRecord, DeltaScope, SessionDelta, SessionTotals};
 
@@ -56,10 +56,6 @@ pub fn session_row_id(harness: &str, session_id: Option<&str>, source_path: &str
 
 fn source_type(snapshot: &SessionSnapshot) -> SourceType {
     SourceType::from_wire(&snapshot.source.environment).unwrap_or(SourceType::Windows)
-}
-
-fn physical_paths_are_case_sensitive(source_type: SourceType) -> bool {
-    matches!(source_type, SourceType::Wsl | SourceType::Linux)
 }
 
 fn lifecycle_preference(state: &str) -> i32 {
@@ -169,11 +165,23 @@ pub fn canonical_snapshots(snapshots: Vec<SessionSnapshot>) -> Vec<(String, Sess
 }
 
 /// `_persistParsedSessions`: bounded transactions at session boundaries.
+#[derive(Clone, Copy)]
+enum SubmissionProducer {
+    Wire,
+    LocalParser,
+}
+
 pub fn apply_session_batch(
     conn: &Connection,
     snapshots: Vec<SessionSnapshot>,
 ) -> StoreResult<usize> {
-    apply_session_batch_with_checkpoints(conn, snapshots, HashMap::new(), None)
+    apply_snapshots(
+        conn,
+        snapshots,
+        HashMap::new(),
+        None,
+        SubmissionProducer::Wire,
+    )
 }
 
 const SMALL_SESSION_ITEMS: usize = 256;
@@ -335,8 +343,14 @@ pub fn apply_session_deltas(
             let snapshot = &delta.snapshot;
             check_parser_version(conn, &snapshot.harness)?;
             let resolver = snapshot_resolver(snapshot);
-            let rows =
-                SessionContent::build(conn, snapshot, &now, &resolver, source_type(snapshot))?;
+            let rows = SessionContent::build(
+                conn,
+                snapshot,
+                &now,
+                &resolver,
+                source_type(snapshot),
+                SubmissionProducer::LocalParser,
+            )?;
             let rest_digest = rows.digest.clone();
             let before = conn.total_changes();
             let message_shape = SessionRows {
@@ -622,7 +636,10 @@ fn session_unit_cost(
 }
 
 /// Snapshot-only work precedes the lease, overlapping its mandatory gap.
-fn prepare_sessions(snapshots: Vec<SessionSnapshot>) -> StoreResult<Vec<PreparedSession>> {
+fn prepare_sessions(
+    snapshots: Vec<SessionSnapshot>,
+    producer: SubmissionProducer,
+) -> StoreResult<Vec<PreparedSession>> {
     let limit = PREPARE_LIMIT.with(std::cell::Cell::get);
     let mut bytes = 0usize;
     let mut stopped = false;
@@ -631,7 +648,7 @@ fn prepare_sessions(snapshots: Vec<SessionSnapshot>) -> StoreResult<Vec<Prepared
         let shape = session_shape(&snapshot);
         let mut content = None;
         if !stopped {
-            let rows = SessionContent::snapshot_rows(&snapshot);
+            let rows = SessionContent::snapshot_rows(&snapshot, producer);
             let size = row_bytes(&rows.messages).saturating_add(row_bytes(&rows.tool_calls));
             if bytes.saturating_add(size) <= limit {
                 bytes += size;
@@ -670,11 +687,28 @@ fn prepare_sessions(snapshots: Vec<SessionSnapshot>) -> StoreResult<Vec<Prepared
     Ok(units)
 }
 
+/// Store snapshots and resume receipts from the in-process parser paths.
 pub fn apply_session_batch_with_checkpoints(
+    conn: &Connection,
+    snapshots: Vec<SessionSnapshot>,
+    records: HashMap<String, CheckpointRecord>,
+    parse_options: Option<crate::resume::CheckpointOptions>,
+) -> StoreResult<usize> {
+    apply_snapshots(
+        conn,
+        snapshots,
+        records,
+        parse_options,
+        SubmissionProducer::LocalParser,
+    )
+}
+
+fn apply_snapshots(
     conn: &Connection,
     snapshots: Vec<SessionSnapshot>,
     mut records: HashMap<String, CheckpointRecord>,
     parse_options: Option<crate::resume::CheckpointOptions>,
+    producer: SubmissionProducer,
 ) -> StoreResult<usize> {
     let _phase = super::write_budget::write_phase("sessions");
     // Every original snapshot is validated: canonicalization in preparation
@@ -684,8 +718,9 @@ pub fn apply_session_batch_with_checkpoints(
         .filter_map(|snapshot| snapshot.machine_id.clone())
         .collect();
     let preparation_started = crate::timing::enabled().then(std::time::Instant::now);
-    let mut units =
-        crate::timing::timed("write: prepare snapshots", || prepare_sessions(snapshots))?;
+    let mut units = crate::timing::timed("write: prepare snapshots", || {
+        prepare_sessions(snapshots, producer)
+    })?;
     let parse_options_hash = parse_options.map(crate::resume::CheckpointOptions::digest);
     for unit in &mut units {
         unit.parse_options_hash = parse_options_hash.clone();
@@ -849,11 +884,41 @@ pub fn apply_session_batch_with_checkpoints(
                 ..
             } = unit;
             check_parser_version(conn, &snapshot.harness)?;
-            // Direct scans supply parser options. Imported snapshots must
-            // distinguish complete reparses from incomplete replays.
-            if parse_options_hash.is_none() && redundant_replay(conn, &id, &snapshot, &candidates)?
+            if matches!(producer, SubmissionProducer::Wire)
+                && redundant_replay(conn, &id, &snapshot, &candidates)?
             {
                 return Ok(());
+            }
+            // An append can reveal an agent ID after the prefix was indexed
+            // under the parent ID. Withdraw only that file's earlier launch
+            // inference. A real parent transcript at another path is unrelated.
+            if matches!(producer, SubmissionProducer::LocalParser)
+                && snapshot.harness == "claude"
+                && snapshot.session.thread_source.as_deref() == Some("subagent")
+                && let Some(parent) = snapshot.session.parent_thread_id.as_deref()
+            {
+                let parent_id = session_row_id("claude", Some(parent), &snapshot.source.path);
+                let changed = conn
+                    .prepare_cached(
+                        "update sessions set launch_marker = null
+                     where id = ? and source_type = ? and source_file_path = ?
+                     and launch_marker is not null",
+                    )?
+                    .execute(params![
+                        parent_id,
+                        snapshot.source.environment,
+                        snapshot.source.path
+                    ])?;
+                if changed > 0 && hub_client::queue_enabled(conn)? {
+                    hub_client::enqueue_session(
+                        conn,
+                        &parent_id,
+                        "claude",
+                        &snapshot.source.path,
+                        &now,
+                        false,
+                    )?;
+                }
             }
             let resolver = snapshot_resolver(&snapshot);
             let replaced = crate::timing::timed("write: session total", || {
@@ -866,6 +931,7 @@ pub fn apply_session_batch_with_checkpoints(
                     SessionApplyContext {
                         lookup: IdentityLookup::Planned(&candidates),
                         prepared: content,
+                        producer,
                         parse_options_hash: parse_options_hash.as_deref(),
                         masks: &transaction_masks.as_ref().expect("transaction masks").1,
                     },
@@ -1086,6 +1152,7 @@ fn encode_membership(values: &[String]) -> String {
 struct SessionApplyContext<'a> {
     lookup: IdentityLookup<'a>,
     prepared: Option<PreparedContent>,
+    producer: SubmissionProducer,
     masks: &'a [ProjectMask],
     parse_options_hash: Option<&'a str>,
 }
@@ -1102,6 +1169,7 @@ fn upsert_session(
     let SessionApplyContext {
         lookup,
         prepared,
+        producer,
         masks,
         parse_options_hash,
     } = context;
@@ -1155,8 +1223,9 @@ fn upsert_session(
             now,
             stored_digest.as_deref(),
             identity_merge.is_some(),
+            producer,
         ),
-        None => SessionContent::build(conn, snapshot, now, resolver, source_type),
+        None => SessionContent::build(conn, snapshot, now, resolver, source_type, producer),
     })?;
     write_session_fields(
         conn,
@@ -1272,7 +1341,8 @@ fn write_session_fields(
            user_message_tokens = ?, assistant_response_tokens = ?, tool_call_tokens = ?,
            detected_project_id = ?, project_refined = ?, last_scanned_utc = ?, last_parsed_utc = ?,
            harness = ?, machine_id = coalesce(?, machine_id),
-           cache_write_input_tokens = ?, reasoning_output_tokens = ?, project_hints_json = ?, parse_options_hash = ?
+           cache_write_input_tokens = ?, reasoning_output_tokens = ?, project_hints_json = ?, parse_options_hash = ?,
+           launch_marker = ?, launch_originator = ?
          where id = ?",
     )?
     .execute(params![
@@ -1319,6 +1389,8 @@ fn write_session_fields(
         serde_json::to_string(&snapshot.project_hints)
             .map_err(|e| StoreError::Io(std::io::Error::other(e)))?,
         parse_options_hash,
+        session.launch_marker,
+        session.launch_originator,
         id,
     ])?;
     Ok(())
@@ -1559,7 +1631,7 @@ fn upsert_search_document(conn: &Connection, document: &SearchDocument<'_>) -> S
 }
 
 /// The stored message columns a snapshot sets, in this order.
-const MESSAGE_COLUMNS: [&str; 16] = [
+const MESSAGE_COLUMNS: [&str; 21] = [
     "author_type",
     "created_at_utc",
     "first_line",
@@ -1576,10 +1648,15 @@ const MESSAGE_COLUMNS: [&str; 16] = [
     "raw_type",
     "token_cache_write",
     "token_reasoning",
+    "turn_trigger",
+    "submission_evidence",
+    "claude_prompt_shape",
+    "claude_native_metadata",
+    "provenance_producer",
 ];
 const CONTENT_PLAIN: usize = 3;
 
-fn message_values(message: &MessageRecord) -> Vec<Value> {
+fn message_values(message: &MessageRecord, producer: SubmissionProducer) -> Vec<Value> {
     let usage = Usage::from(message.usage);
     let flag = |value: bool| Value::Integer(i64::from(value));
     let text = |value: Option<String>| value.map_or(Value::Null, Value::Text);
@@ -1601,6 +1678,21 @@ fn message_values(message: &MessageRecord) -> Vec<Value> {
         text(message.raw_type.clone()),
         number(usage.cache_write_input_tokens),
         number(usage.reasoning_output_tokens),
+        text(message.turn_trigger.clone()),
+        text(message.submission_evidence.clone()),
+        message
+            .claude_prompt_shape
+            .map_or(Value::Null, |value| Value::Integer(i64::from(value))),
+        text(
+            message
+                .claude_native_metadata
+                .as_ref()
+                .map(|value| serde_json::Value::Object(value.clone()).to_string()),
+        ),
+        match producer {
+            SubmissionProducer::Wire => Value::Null,
+            SubmissionProducer::LocalParser => Value::Text("local_parser".to_owned()),
+        },
     ]
 }
 
@@ -1880,6 +1972,7 @@ impl PreparedContent {
         now: &str,
         stored: Option<&str>,
         merges: bool,
+        producer: SubmissionProducer,
     ) -> StoreResult<SessionContent> {
         let ids = resolve_usage_steps(conn, &self.resolution, now)?;
         if ids == self.planned_ids && !merges {
@@ -1896,7 +1989,7 @@ impl PreparedContent {
         PREPARED_FALLBACKS.with(|value| value.set(value.get() + 1));
         super::write_budget::record_prepared_fallback();
         // Resolution already ran: rebuilding must not repeat its writes.
-        let mut rows = SessionContent::snapshot_rows(snapshot);
+        let mut rows = SessionContent::snapshot_rows(snapshot, producer);
         (rows.usage_events, rows.usage_inputs) = usage_rows_from(snapshot, &self.resolution, &ids);
         rows.finish_digest();
         Ok(rows)
@@ -1913,12 +2006,12 @@ impl SessionContent {
             digest: String::new(),
         }
     }
-    fn snapshot_rows(snapshot: &SessionSnapshot) -> Self {
+    fn snapshot_rows(snapshot: &SessionSnapshot, producer: SubmissionProducer) -> Self {
         Self {
             messages: snapshot
                 .messages
                 .iter()
-                .map(|message| (message.index, message_values(message)))
+                .map(|message| (message.index, message_values(message, producer)))
                 .collect(),
             tool_calls: snapshot
                 .tool_calls
@@ -1942,8 +2035,9 @@ impl SessionContent {
         now: &str,
         resolver: &ProjectResolver,
         source_type: SourceType,
+        producer: SubmissionProducer,
     ) -> StoreResult<Self> {
-        let mut rows = Self::snapshot_rows(snapshot);
+        let mut rows = Self::snapshot_rows(snapshot, producer);
         let resolution = usage_resolution_steps(snapshot, resolver, source_type);
         let ids = resolve_usage_steps(conn, &resolution, now)?;
         (rows.usage_events, rows.usage_inputs) = usage_rows_from(snapshot, &resolution, &ids);
@@ -1961,10 +2055,28 @@ fn content_digest(tables: &[(&str, &[SessionRow])]) -> String {
 
 fn digest_tables(hasher: &mut Sha256, tables: &[(&str, &[SessionRow])]) {
     for (table, rows) in tables {
+        // Preserve the schema-34 byte encoding for provenance-free messages.
+        // A separate domain covers the complete row when any provenance exists.
+        const PROVENANCE_START: usize = MESSAGE_COLUMNS.len() - 5;
+        let messages = *table == "messages";
+        let legacy_messages = messages
+            && rows.iter().all(|(_, columns)| {
+                columns[PROVENANCE_START..]
+                    .iter()
+                    .all(|value| *value == Value::Null)
+            });
         hasher.update(table.as_bytes());
+        if messages && !legacy_messages {
+            hasher.update(b".submission_provenance");
+        }
         hasher.update((rows.len() as u64).to_le_bytes());
         for (key, values) in rows.iter() {
             hasher.update(key.to_le_bytes());
+            let values = if legacy_messages {
+                &values[..PROVENANCE_START]
+            } else {
+                values.as_slice()
+            };
             for value in values {
                 match value {
                     Value::Null => hasher.update([0u8]),

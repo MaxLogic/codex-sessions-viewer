@@ -4880,7 +4880,17 @@ fn previous_schema_fixture(store: Store, version: i64) -> Store {
     let mut conn = rusqlite::Connection::open(&path).unwrap();
     schema::configure(&mut conn, schema::BUSY_TIMEOUT_MS).unwrap();
     assert_eq!(schema::last_applied_version(&conn).unwrap(), version);
-    assert_eq!(conn.query_row("select count(*) from sqlite_schema where name in ('session_parse_checkpoints','idx_session_parse_checkpoints_session','idx_tool_calls_session_tool_index')", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    let checkpoints_version = schema::MIGRATIONS
+        .iter()
+        .find(|migration| {
+            migration
+                .filename
+                .ends_with("_session_parse_checkpoints.sql")
+        })
+        .unwrap()
+        .version;
+    let expected_checkpoints_objects = if version >= checkpoints_version { 3 } else { 0 };
+    assert_eq!(conn.query_row("select count(*) from sqlite_schema where name in ('session_parse_checkpoints','idx_session_parse_checkpoints_session','idx_tool_calls_session_tool_index')", [], |row| row.get::<_, i64>(0)).unwrap(), expected_checkpoints_objects);
     Store {
         conn,
         path: path.display().to_string(),
@@ -5498,5 +5508,77 @@ fn legacy_packed_discovery_rechecks_competing_reference_replacement() {
     assert_eq!(
         actual, replacement,
         "normal reference installed after discovery must not be rewritten"
+    );
+}
+
+#[test]
+fn submission_provenance_codex_wire_labels_cannot_type_a_row_at_hub() {
+    let temp = TempDir::new("codex-wire-origin");
+    let hub = start(&temp);
+    let mut old = record("old-codex-wire");
+    old["record"]["messages"][0]["submission_origin"] = json!("typed");
+    let mut current = record("new-codex-wire");
+    current["record"]["session"]["launch_marker"] = json!("cli");
+    let row = &mut current["record"]["messages"][0];
+    row["turn_trigger"] = json!("user");
+    row["submission_evidence"] = json!("user.text");
+    row["submission_origin"] = json!("typed");
+    row["claude_prompt_shape"] = json!(true);
+    row["claude_native_metadata"] = json!({});
+    upload(&hub, MACHINE_A_TOKEN, 1, "codex-wire", vec![old, current]).unwrap();
+    assert_eq!(
+        hub_rows(
+            &temp,
+            "select count(*) from message_submission_origins where submission_origin='unknown'"
+        ),
+        2
+    );
+    assert_eq!(
+        hub_rows(
+            &temp,
+            "select count(*) from message_submission_origins where submission_origin='typed'"
+        ),
+        0
+    );
+    assert_eq!(
+        hub_rows(
+            &temp,
+            "select count(*) from messages where turn_trigger='user' and submission_evidence='user.text'"
+        ),
+        1
+    );
+}
+
+#[test]
+fn submission_provenance_all_wire_cases_are_ineligible_at_hub() {
+    let temp = TempDir::new("wire-authority");
+    let hub = start(&temp);
+    let cases = support::submission_wire_cases();
+    let total = cases.len() as i64;
+    for (index, batch) in cases.chunks(64).enumerate() {
+        let sequence = index as i64 + 1;
+        upload(
+            &hub,
+            MACHINE_A_TOKEN,
+            sequence,
+            &format!("wire-authority-{sequence}"),
+            batch.to_vec(),
+        )
+        .unwrap();
+    }
+    assert_eq!(hub_rows(&temp, "select count(*) from messages"), total);
+    assert_eq!(
+        hub_rows(
+            &temp,
+            "select count(*) from messages where provenance_producer is not null"
+        ),
+        0
+    );
+    assert_eq!(
+        hub_rows(
+            &temp,
+            "select count(*) from message_submission_origins where submission_origin='typed'"
+        ),
+        0
     );
 }

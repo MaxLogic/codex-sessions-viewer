@@ -23,7 +23,7 @@ use serde_json::{Map, Value, json};
 
 use crate::codex::parser::{
     DEFAULT_MAX_MESSAGE_CONTENT_CHARS, DEFAULT_MAX_TOOL_OUTPUT_PREVIEW_CHARS, ParseError,
-    ParseErrorKind, file_modified_utc,
+    ParseErrorKind, SourceType, file_modified_utc,
 };
 use crate::contract::{
     MessageRecord, SessionRecord, ToolCallRecord, UsageEventRecord, UsageRecord,
@@ -31,6 +31,7 @@ use crate::contract::{
 use crate::dart::{
     DartDateTime, json_decode, json_encode, json_int, sha256_hex, trim, truncate_utf16,
 };
+use crate::path_mapping::physical_path_tag_eq;
 
 pub const CLAUDE_PARSER_VERSION: i64 = 1;
 pub const HARNESS: &str = "claude";
@@ -72,6 +73,174 @@ fn string<'v>(map: &'v Map<String, Value>, key: &str) -> Option<&'v str> {
 
 fn object<'v>(map: &'v Map<String, Value>, key: &str) -> Option<&'v Map<String, Value>> {
     map.get(key).and_then(Value::as_object)
+}
+
+/// Claude also writes user-role records for generated transcript entries.
+fn has_prompt_shape(record: &Map<String, Value>) -> bool {
+    if string(record, "type") != Some("user") {
+        return false;
+    }
+    let Some(message) =
+        object(record, "message").filter(|message| string(message, "role") == Some("user"))
+    else {
+        return false;
+    };
+    match message.get("content") {
+        Some(Value::String(text)) => is_prompt_text(text),
+        Some(Value::Array(blocks)) => {
+            let mut has_prompt_text = false;
+            for block in blocks {
+                let Some(block) = block.as_object() else {
+                    return false;
+                };
+                match string(block, "type") {
+                    Some("text") if string(block, "text").is_some_and(is_prompt_text) => {
+                        has_prompt_text = true;
+                    }
+                    Some("image" | "document") if object(block, "source").is_some() => {}
+                    _ => return false,
+                }
+            }
+            has_prompt_text
+        }
+        _ => false,
+    }
+}
+
+// These names also appear in the SQL attribution view. Keep only provenance
+// fields, since the transcript also includes content and unrelated metadata.
+const NATIVE_PROMPT_FLAGS: &[&str] = &[
+    "isMeta",
+    "isCompactSummary",
+    "isVisibleInTranscriptOnly",
+    "isSidechain",
+    "queueTranscriptOnly",
+    "textNotTyped",
+    "handedOff",
+    "isVirtual",
+    "queueSkipAttachments",
+];
+const NATIVE_WAKE_MARKERS: &[&str] = &["wakeupSource", "scheduledTaskId"];
+const PROMPT_INDICATORS: &[&str] = &[
+    "hasAgentId",
+    "hasToolAssistant",
+    "hasToolUseResult",
+    "hasToolResultBlock",
+    "hasGeneratedText",
+    "isSubagentFile",
+];
+
+fn native_prompt_metadata(record: &Map<String, Value>, subagent_file: bool) -> Map<String, Value> {
+    let mut metadata: Map<_, _> = NATIVE_PROMPT_FLAGS
+        .iter()
+        .chain(NATIVE_WAKE_MARKERS)
+        .chain(&["promptSource", "turnOrigin"])
+        .filter_map(|&key| record.get(key).map(|value| (key.to_owned(), value.clone())))
+        .collect();
+    if let Some(origin) = record.get("origin").filter(|origin| !origin.is_null()) {
+        metadata.insert(
+            "originKind".to_owned(),
+            origin.get("kind").cloned().unwrap_or(Value::Null),
+        );
+    }
+    let content = object(record, "message").and_then(|message| message.get("content"));
+    let blocks = content.and_then(Value::as_array);
+    let generated_text = content
+        .and_then(Value::as_str)
+        .is_some_and(is_generated_text)
+        || blocks.is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                block.get("type").and_then(Value::as_str) == Some("text")
+                    && block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_generated_text)
+            })
+        });
+    let tool_result = blocks.is_some_and(|blocks| {
+        blocks
+            .iter()
+            .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+    });
+    let present = |key| record.get(key).is_some_and(|value| !value.is_null());
+    for (key, observed) in [
+        ("hasAgentId", present("agentId")),
+        ("hasToolAssistant", present("sourceToolAssistantUUID")),
+        ("hasToolUseResult", present("toolUseResult")),
+        ("hasToolResultBlock", tool_result),
+        ("hasGeneratedText", generated_text),
+        ("isSubagentFile", subagent_file),
+    ] {
+        if observed {
+            metadata.insert(key.to_owned(), Value::Bool(true));
+        }
+    }
+    metadata
+}
+
+// Launch inference needs the same exclusions as the SQL attribution view.
+fn native_prompt_allowed(metadata: &Map<String, Value>) -> bool {
+    !NATIVE_PROMPT_FLAGS
+        .iter()
+        .chain(PROMPT_INDICATORS)
+        .any(|&key| {
+            metadata
+                .get(key)
+                .is_some_and(|value| value.as_bool() != Some(false))
+        })
+        && !NATIVE_WAKE_MARKERS
+            .iter()
+            .any(|&key| metadata.contains_key(key))
+        && metadata
+            .get("promptSource")
+            .is_none_or(|value| value.as_str() == Some("typed"))
+        && metadata
+            .get("originKind")
+            .is_none_or(|value| value.as_str() == Some("human"))
+        && metadata
+            .get("turnOrigin")
+            .is_none_or(|value| value.is_null() || value.as_str() == Some("human"))
+}
+
+fn is_prompt_text(text: &str) -> bool {
+    !trim(text).is_empty() && !is_generated_text(text)
+}
+
+fn is_generated_text(text: &str) -> bool {
+    let text = trim(text);
+    if matches!(
+        text,
+        "[Request interrupted by user]" | "[Request interrupted by user for tool use]"
+    ) || text.starts_with("This session is being continued from a previous conversation")
+        || text.starts_with("Caveat: The messages below were generated")
+    {
+        return true;
+    }
+    // Claude wraps commands, hook context, and background notices on this
+    // channel. Only inspect a leading tag, so ordinary prompts can quote them.
+    let tag = text
+        .strip_prefix('<')
+        .and_then(|text| text.split(['>', ' ', '\t', '\r', '\n']).next());
+    matches!(
+        tag,
+        Some(
+            "command-name"
+                | "command-message"
+                | "command-args"
+                | "local-command-caveat"
+                | "local-command-stdout"
+                | "local-command-stderr"
+                | "bash-input"
+                | "bash-stdout"
+                | "bash-stderr"
+                | "system-reminder"
+                | "hook-feedback"
+                | "user-prompt-submit-hook"
+                | "task-notification"
+                | "teammate-message"
+                | "wake"
+        )
+    )
 }
 
 fn first_line(value: &str) -> String {
@@ -123,8 +292,11 @@ struct Builder {
     usage_index: HashMap<String, usize>,
     models: Vec<String>,
     session_id: Option<String>,
+    launch_marker: Option<String>,
+    launch_seen: bool,
     agent_id: Option<String>,
     is_sidechain: bool,
+    subagent_file: bool,
     cwd: Option<String>,
     title: Option<String>,
     summary: Option<String>,
@@ -384,8 +556,11 @@ impl Builder {
             usage_index: HashMap::new(),
             models: Vec::new(),
             session_id: None,
+            launch_marker: None,
+            launch_seen: false,
             agent_id: None,
             is_sidechain: false,
+            subagent_file: false,
             cwd: None,
             title: None,
             summary: None,
@@ -419,6 +594,10 @@ impl Builder {
             index,
             author_type: author.to_owned(),
             raw_type: Some(raw_type.to_owned()),
+            turn_trigger: None,
+            submission_evidence: None,
+            claude_prompt_shape: None,
+            claude_native_metadata: None,
             created_at_utc: at.map(DartDateTime::to_iso8601),
             first_line: first_line(content),
             content_plain,
@@ -459,6 +638,18 @@ impl Builder {
         {
             self.session_id = Some(id.to_owned());
         }
+        let prompt_shape = has_prompt_shape(record);
+        let native_metadata = if kind == "user" {
+            native_prompt_metadata(record, self.subagent_file)
+        } else {
+            Map::new()
+        };
+        if !self.launch_seen && prompt_shape && native_prompt_allowed(&native_metadata) {
+            self.launch_seen = true;
+            self.launch_marker = string(record, "entrypoint")
+                .filter(|value| !trim(value).is_empty())
+                .map(str::to_owned);
+        }
         if self.agent_id.is_none()
             && let Some(agent) = string(record, "agentId")
         {
@@ -481,7 +672,14 @@ impl Builder {
             self.git_branches.insert(branch.to_owned());
         }
         match kind.as_str() {
-            "user" => self.user(options, resumed, record, at, abandon_reason),
+            "user" => self.user(
+                options,
+                resumed,
+                record,
+                at,
+                (prompt_shape, native_metadata),
+                abandon_reason,
+            ),
             "assistant" => self.assistant(options, resumed, ordinal, record, at, abandon_reason),
             "system" => {
                 let content = text_of(record.get("content"));
@@ -526,6 +724,7 @@ impl Builder {
         resumed: bool,
         record: &Map<String, Value>,
         at: Option<DartDateTime>,
+        evidence: (bool, Map<String, Value>),
         abandon_reason: &mut AbandonReason,
     ) {
         let Some(message) = object(record, "message") else {
@@ -538,6 +737,7 @@ impl Builder {
         } else {
             "user"
         };
+        let previous_count = self.messages.len();
         match message.get("content") {
             Some(Value::Array(blocks)) => {
                 let mut texts = Vec::new();
@@ -570,6 +770,13 @@ impl Builder {
                 let text = text_of(other);
                 self.message(options, author, "message", at, &text, None);
             }
+        }
+        if let Some(row) = self.messages.get_mut(previous_count) {
+            row.submission_evidence = string(record, "entrypoint")
+                .filter(|value| !trim(value).is_empty())
+                .map(str::to_owned);
+            row.claude_prompt_shape = Some(evidence.0);
+            row.claude_native_metadata = Some(evidence.1);
         }
     }
 
@@ -914,6 +1121,13 @@ pub struct ClaudeParse {
     pub scope: Option<DeltaScope>,
     pub checkpoint: Option<CheckpointRecord>,
 }
+pub fn parse_transcript_with(
+    path: &str,
+    options: &ClaudeOptions,
+    resume: Resume,
+) -> Result<ClaudeParse, ParseError> {
+    parse_transcript_from(path, SourceType::native(), options, resume)
+}
 #[deny(
     clippy::arithmetic_side_effects,
     clippy::indexing_slicing,
@@ -924,27 +1138,30 @@ pub struct ClaudeParse {
     clippy::cast_sign_loss,
     clippy::cast_possible_truncation
 )]
-pub fn parse_transcript_with(
+pub(crate) fn parse_transcript_from(
     path: &str,
+    source_type: SourceType,
     options: &ClaudeOptions,
     resume: Resume,
 ) -> Result<ClaudeParse, ParseError> {
     let policy = resume.policy();
-    match parse_transcript_inner(path, options, resume)? {
+    match parse_transcript_inner(path, source_type, options, resume)? {
         Ok(parsed) => Ok(parsed),
-        Err(reason) => match parse_transcript_inner(path, options, Resume::Fresh(policy))? {
-            Ok(mut parsed) => {
-                parsed.outcome = ResumeOutcome::Abandoned(reason);
-                Ok(parsed)
+        Err(reason) => {
+            match parse_transcript_inner(path, source_type, options, Resume::Fresh(policy))? {
+                Ok(mut parsed) => {
+                    parsed.outcome = ResumeOutcome::Abandoned(reason);
+                    Ok(parsed)
+                }
+                Err(_) => Err(ParseError {
+                    source_path: path.to_owned(),
+                    kind: ParseErrorKind::Io,
+                    message: "Source positions exceed supported bounds.".to_owned(),
+                    line: None,
+                    column: None,
+                }),
             }
-            Err(_) => Err(ParseError {
-                source_path: path.to_owned(),
-                kind: ParseErrorKind::Io,
-                message: "Source positions exceed supported bounds.".to_owned(),
-                line: None,
-                column: None,
-            }),
-        },
+        }
     }
 }
 #[deny(
@@ -959,6 +1176,7 @@ pub fn parse_transcript_with(
 )]
 fn parse_transcript_inner(
     path: &str,
+    source_type: SourceType,
     options: &ClaudeOptions,
     resume: Resume,
 ) -> Result<Result<ClaudeParse, AbandonReason>, ParseError> {
@@ -976,6 +1194,20 @@ fn parse_transcript_inner(
     let checkpoint_options = CheckpointOptions::from(*options);
     let mut file = SourceReader::open(path).map_err(io_error)?;
     let mut builder = Builder::new();
+    // Resolve directory junctions and Win32 aliases before classifying a
+    // native file. WSL paths use the bridge's case-sensitive spelling.
+    let physical = if source_type == SourceType::native() {
+        std::fs::canonicalize(path).map_err(io_error)?
+    } else {
+        Path::new(path).to_owned()
+    };
+    let subagent_file = physical
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| physical_path_tag_eq(source_type, name, "subagents"));
+    builder.subagent_file = subagent_file;
+    builder.is_sidechain = subagent_file;
     let mut capture = WindowCapture::fresh(size);
     let mut scope = None;
     let mut previous_checkpoint = None;
@@ -983,7 +1215,10 @@ fn parse_transcript_inner(
     if let Resume::From(loaded) = resume {
         let cp = *loaded.checkpoint;
         if !policy.enabled
-            || !path.to_lowercase().ends_with(".jsonl")
+            || !Path::new(path)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| physical_path_tag_eq(source_type, ext, "jsonl"))
             || !cp.matches(
                 path,
                 HARNESS,
@@ -998,7 +1233,7 @@ fn parse_transcript_inner(
             Ok(state) => state,
             Err(_) => return Ok(Err(AbandonReason::Structure)),
         };
-        if !builder.valid_checkpoint(&cp) {
+        if builder.subagent_file != subagent_file || !builder.valid_checkpoint(&cp) {
             return Ok(Err(AbandonReason::Structure));
         }
         let Some((tail, head)) = cp
@@ -1160,20 +1395,17 @@ fn parse_transcript_inner(
         needs_reread = true;
     }
 
-    let file_agent = Path::new(path)
+    let file_agent = physical
         .file_stem()
         .and_then(|stem| stem.to_str())
-        .and_then(|stem| stem.strip_prefix("agent-"))
-        .map(str::to_owned);
-    let in_subagents_folder = Path::new(path)
-        .parent()
-        .and_then(|parent| parent.file_name())
-        .is_some_and(|name| name == "subagents");
+        .and_then(|stem| stem.split_at_checked("agent-".len()))
+        .filter(|(tag, _)| physical_path_tag_eq(source_type, tag, "agent-"))
+        .map(|(_, agent)| agent.to_owned());
     let agent = builder
         .agent_id
         .clone()
         .or(file_agent)
-        .filter(|_| in_subagents_folder || builder.is_sidechain);
+        .filter(|_| subagent_file || builder.is_sidechain);
     let parent = builder.session_id.clone();
     let session_id = match (&parent, &agent) {
         (Some(parent), Some(agent)) => Some(format!("{parent}:agent-{agent}")),
@@ -1213,6 +1445,11 @@ fn parse_transcript_inner(
                 session_id,
                 thread_name: builder.title.clone(),
                 thread_source: agent.as_ref().map(|_| "subagent".to_owned()),
+                launch_marker: if agent.is_some() {
+                    None
+                } else {
+                    builder.launch_marker
+                },
                 parent_thread_id: agent.as_ref().and(parent),
                 // All of a subagent's own usage is local; this keeps the viewer's
                 // legacy fork reconciliation (a Codex concept) away from it.

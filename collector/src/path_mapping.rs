@@ -8,6 +8,19 @@ use crate::dart::{to_lower, trim};
 /// does; Windows and macOS (by default) do not. Decide it here, not per caller.
 pub const HOST_PATHS_ARE_CASE_SENSITIVE: bool = !cfg!(any(windows, target_os = "macos"));
 
+pub(crate) fn physical_paths_are_case_sensitive(source_type: SourceType) -> bool {
+    matches!(source_type, SourceType::Wsl | SourceType::Linux)
+}
+
+/// Compare a physical path component with a known ASCII file or directory tag.
+pub(crate) fn physical_path_tag_eq(source_type: SourceType, component: &str, tag: &str) -> bool {
+    if physical_paths_are_case_sensitive(source_type) {
+        component == tag
+    } else {
+        component.eq_ignore_ascii_case(tag)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PathMapper {
     pub wsl_unc_root: String,

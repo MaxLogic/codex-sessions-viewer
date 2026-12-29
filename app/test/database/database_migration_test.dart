@@ -28,6 +28,44 @@ void main() {
   });
 
   test(
+    'migration 35 preserves a populated schema 34 copy without guessing origins',
+    () async {
+      await _seedNativeMigration28(dbFile);
+      final old = await DatabaseMigrator(
+        sqlRoot: Directory('../sql'),
+        supportedSchemaVersion: 34,
+      ).openAndMigrate(dbFile);
+      expect(old.canStartNormalUi, isTrue, reason: old.fatalError?.details);
+      final before = openFileBackedDatabase(dbFile, maintenanceWriter: true);
+      final rows = _nativeMigrationRows(before);
+      before.close();
+      final copy = await dbFile.copy(p.join(tempDir.path, 'upgrade.sqlite'));
+      final upgraded = await DatabaseMigrator(
+        sqlRoot: Directory('../sql'),
+      ).openAndMigrate(copy);
+      expect(
+        upgraded.canStartNormalUi,
+        isTrue,
+        reason: upgraded.fatalError?.details,
+      );
+      final db = openFileBackedDatabase(copy, maintenanceWriter: true);
+      addTearDown(db.close);
+      expect(_nativeMigrationRows(db), rows);
+      expect(
+        db.select('select launch_marker from sessions').single['launch_marker'],
+        isNull,
+      );
+      expect(
+        db
+            .select('select submission_origin from message_submission_origins')
+            .single['submission_origin'],
+        'unknown',
+      );
+      expect(db.select('pragma foreign_key_check'), isEmpty);
+    },
+  );
+
+  test(
     'migration 31 indexes both status paths without changing stored rows',
     () async {
       await _seedNativeMigration28(dbFile);
@@ -1237,10 +1275,8 @@ void main() {
       ),
       hasLength(3),
     );
-    expect(
-      versionRows.last['filename'],
-      '${latestSchemaVersion.toString().padLeft(3, '0')}_session_parse_checkpoints.sql',
-    );
+    expect(versionRows[33]['filename'], '034_session_parse_checkpoints.sql');
+    expect(versionRows[34]['filename'], '035_launch_provenance.sql');
     expect(
       db.select(
         "select name from sqlite_master where name = 'session_parse_checkpoints'",
@@ -1250,6 +1286,18 @@ void main() {
     expect(_indexExists(db, 'idx_tool_calls_session_tool_index'), isTrue);
     expect(_indexExists(db, 'idx_session_parse_checkpoints_session'), isTrue);
     expect(_columnExists(db, 'sessions', 'parse_options_hash'), isTrue);
+    expect(_columnExists(db, 'sessions', 'launch_marker'), isTrue);
+    expect(_columnExists(db, 'sessions', 'launch_originator'), isTrue);
+    expect(_columnExists(db, 'messages', 'turn_trigger'), isTrue);
+    expect(_columnExists(db, 'messages', 'submission_evidence'), isTrue);
+    expect(_columnExists(db, 'messages', 'claude_prompt_shape'), isTrue);
+    expect(_columnExists(db, 'messages', 'claude_native_metadata'), isTrue);
+    expect(_columnExists(db, 'messages', 'provenance_producer'), isTrue);
+    expect(_columnExists(db, 'messages', 'submission_origin'), isFalse);
+    expect(
+      _columnExists(db, 'message_submission_origins', 'submission_origin'),
+      isTrue,
+    );
     expect(
       _columnExists(db, 'session_parse_checkpoints', 'parse_options_hash'),
       isTrue,
@@ -4053,7 +4101,8 @@ List<String> _nativeMigrationObjects(Database db) => db
       where type in ('index', 'trigger', 'view') and sql is not null
       and name not in ('trg_sessions_t3_change',
         'idx_sessions_harness_source_path', 'idx_sessions_harness_source_unc_path',
-        'idx_session_parse_checkpoints_session', 'idx_tool_calls_session_tool_index')
+        'idx_session_parse_checkpoints_session', 'idx_tool_calls_session_tool_index',
+        'message_submission_origins')
       and name not like 'hub_status_plan_dirty_%'
       order by object
     ''')
@@ -4131,8 +4180,18 @@ Map<String, List<Map<String, Object?>>> _nativeMigrationRows(Database db) => {
               'reasoning_output_tokens',
               'project_hints_json',
               'parse_options_hash',
+              'launch_marker',
+              'launch_originator',
             },
-            'messages' => const {'token_cache_write', 'token_reasoning'},
+            'messages' => const {
+              'token_cache_write',
+              'token_reasoning',
+              'turn_trigger',
+              'submission_evidence',
+              'claude_prompt_shape',
+              'claude_native_metadata',
+              'provenance_producer',
+            },
             _ => const <String>{},
           };
           for (final column in addedColumns) {

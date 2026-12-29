@@ -12,7 +12,7 @@
 //! are UTC ISO-8601 strings. `null` token buckets mean "not reported", never 0.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::codex::parser::{
     AuthorType, PARSER_VERSION, ParsedMessage, ParsedSession, ParsedToolCall, ParsedUsageEvent,
@@ -113,6 +113,12 @@ pub struct SessionRecord {
     pub thread_name: Option<String>,
     #[serde(default)]
     pub thread_source: Option<String>,
+    /// Claude's entrypoint or Codex's session source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_marker: Option<String>,
+    /// Codex's session_meta originator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_originator: Option<String>,
     #[serde(default)]
     pub parent_thread_id: Option<String>,
     #[serde(default)]
@@ -182,6 +188,18 @@ pub struct MessageRecord {
     pub author_type: String,
     #[serde(default)]
     pub raw_type: Option<String>,
+    /// Codex's enclosing turn trigger on local user messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_trigger: Option<String>,
+    /// The row's Claude entrypoint or Codex content kind(s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_evidence: Option<String>,
+    /// Whether the Claude record has the shape of a user prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_prompt_shape: Option<bool>,
+    /// Native Claude fields relevant to prompt origin, keyed by transcript name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_native_metadata: Option<Map<String, Value>>,
     #[serde(default)]
     pub created_at_utc: Option<String>,
     pub first_line: String,
@@ -519,6 +537,10 @@ impl From<&ParsedMessage> for MessageRecord {
             index: message.index,
             author_type: message.author_type.name().to_owned(),
             raw_type: message.raw_type.clone(),
+            turn_trigger: message.turn_trigger.clone(),
+            submission_evidence: message.submission_evidence.clone(),
+            claude_prompt_shape: None,
+            claude_native_metadata: None,
             created_at_utc: iso(message.created_at_utc),
             first_line: message.first_line.clone(),
             content_plain: message.content_plain.clone(),
@@ -617,6 +639,8 @@ pub fn codex_snapshot(
             session_id: parsed.session_id.clone(),
             thread_name,
             thread_source: parsed.thread_source.clone(),
+            launch_marker: parsed.launch_marker.clone(),
+            launch_originator: parsed.launch_originator.clone(),
             parent_thread_id: parsed.parent_thread_id.clone(),
             forked_from_id: parsed.forked_from_id.clone(),
             history_base_thread_id: parsed.history_base_thread_id.clone(),

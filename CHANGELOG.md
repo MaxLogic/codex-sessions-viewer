@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- Schema 35 stores Claude Code and Codex launch metadata. The
+  `message_submission_origins` view identifies eligible locally parsed Claude
+  CLI prompts. Imported records and Codex turns never count as typed prompts.
+  Upgrade the viewer, collector and hub together. A forced scan fills the new
+  fields wherever the original transcripts remain available.
+
 - Upgraded to Flutter 3.50.4 and the native window and display APIs. Window
   placement now ignores minimized coordinates and saves the latest bounds
   during rapid resizes.
