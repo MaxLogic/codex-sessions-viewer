@@ -55,6 +55,7 @@ pub(super) fn finished(command: &str, report: &CollectReport) -> Value {
         "directories_scanned": counts.directories_scanned,
         "files_found": counts.files_found, "files_skipped": counts.files_skipped,
         "files_parsed": counts.files_parsed, "files_failed": counts.files_failed,
+        "cached_failures": counts.cached_failures,
         "sessions_missing": counts.sessions_missing,
         "persistence_flushes": counts.persistence_flushes,
         "cache_repair": repair, "write_hold": report.write_hold,
@@ -77,6 +78,8 @@ mod tests {
         let long = "\u{1}".repeat(20_000);
         let mut report = CollectReport::default();
         report.counts.files_parsed = 147_500;
+        report.counts.files_failed = 14;
+        report.counts.cached_failures = 13;
         report.applied.sessions = 147_500;
         for index in 0..200 {
             report.errors.push(SourceStatus {
@@ -110,6 +113,8 @@ mod tests {
         let mut event = finished("codex scan", &report);
         event["id"] = json!("x".repeat(protocol::MAX_ID_BYTES));
         assert_eq!(event["files_parsed"], 147_500);
+        assert_eq!(event["files_failed"], 14);
+        assert_eq!(event["cached_failures"], 13);
         assert_eq!(event["sessions_written"], 147_500);
         assert_eq!(event["all_configured_roots_reachable"], false);
         assert_eq!(event["errors"].as_array().unwrap().len(), 100);

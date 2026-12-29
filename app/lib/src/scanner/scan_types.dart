@@ -37,6 +37,7 @@ class ScanProgress {
   int filesSkipped = 0;
   int filesParsed = 0;
   int filesFailed = 0;
+  int cachedFailures = 0;
   int sessionsAdded = 0;
   int sessionsChanged = 0;
   int sessionsMissing = 0;
@@ -82,6 +83,16 @@ class SessionScanResult {
   /// Additional file diagnostics omitted from the bounded resident summary.
   final int errorsOmitted;
   final int unreachablePathsOmitted;
+
+  // The collector includes unreachable paths and reused failures in filesFailed.
+  int get failedThisScan =>
+      (progress.filesFailed -
+              progress.cachedFailures -
+              unreachablePathsOmitted -
+              errors
+                  .where((e) => e.status == SessionFileStatus.pathUnreachable)
+                  .length)
+          .clamp(0, progress.filesFailed);
 
   /// Additional cache repair details omitted from the resident summary.
   final int pruneFailuresOmitted;

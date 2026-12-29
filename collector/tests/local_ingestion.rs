@@ -1233,6 +1233,7 @@ fn an_unchanged_malformed_rollout_is_not_read_again_until_it_changes() {
         (Some(0), Some(1))
     );
     let message = first["errors"][0]["message"].clone();
+    assert_eq!(first["cached_failures"], 0);
 
     // Same size and time, now valid: the stored failure is reported unread.
     let file = support::day_folder(&home).join("malformed_line.jsonl");
@@ -1248,6 +1249,7 @@ fn an_unchanged_malformed_rollout_is_not_read_again_until_it_changes() {
         (Some(0), Some(1))
     );
     assert_eq!(unchanged["errors"][0]["message"], message);
+    assert_eq!(unchanged["cached_failures"], 1);
     assert_eq!(
         count(
             &open(&db),

@@ -665,6 +665,7 @@ class ResidentCollectorClient extends ChangeNotifier {
       ..filesSkipped = _sum(counts.values, 'files_skipped')
       ..filesParsed = _sum(counts.values, 'files_parsed')
       ..filesFailed = _sum(counts.values, 'files_failed')
+      ..cachedFailures = _sum(counts.values, 'cached_failures')
       ..sessionsMissing = _sum(counts.values, 'sessions_missing');
     try {
       await for (final event in _request(request)) {

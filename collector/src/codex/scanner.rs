@@ -117,6 +117,8 @@ pub struct ScanCounts {
     pub files_skipped: u64,
     pub files_parsed: u64,
     pub files_failed: u64,
+    /// Subset of files_failed reported from the unchanged-failure cache.
+    pub cached_failures: u64,
     pub sessions_missing: u64,
 }
 
@@ -782,6 +784,7 @@ pub fn scan_incremental<E>(
                 });
             if let Some(failure) = unchanged_failure {
                 counts.files_failed += 1;
+                counts.cached_failures += 1;
                 let entry = status(
                     &candidate.path,
                     &failure.status,

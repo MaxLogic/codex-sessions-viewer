@@ -1327,7 +1327,7 @@ void main() {
   );
 
   test(
-    'runtime refresh status reports cached available sessions separately',
+    'status counts include cached sessions independently of files parsed',
     () async {
       final temp = await Directory.systemTemp.createTemp(
         'csv_runtime_cached_status_',
@@ -1368,11 +1368,8 @@ void main() {
       expect(firstResult.rows, hasLength(1));
       expect(firstResult.persistenceFlushCount, 1);
       expect(secondResult.rows, hasLength(1));
-      expect(secondResult.statusMessage, contains('1 session available'));
-      expect(
-        secondResult.statusMessage,
-        contains('0 new or changed sessions parsed'),
-      );
+      expect(secondResult.statusMessage, contains('1 session before filters'));
+      expect(secondResult.statusMessage, contains('0 files parsed'));
     },
   );
 
@@ -3485,6 +3482,80 @@ void main() {
     );
   }
 
+  test('status counts distinguish cached failures from failed attempts', () async {
+    final root = await Directory.systemTemp.createTemp('refresh-counts-');
+    final database = File(p.join(root.path, 'viewer.sqlite'));
+    final settings = File(p.join(root.path, 'settings.toml'));
+    await SettingsRepository(settings).save(
+      AppSettings.defaults().copyWith(
+        paths: PathSettings(windowsCodexPath: root.path, wslCodexUncPath: ''),
+        logging: _testLogging(root),
+      ),
+    );
+    expect((await _migrateCollectorFixture(database)).canStartNormalUi, isTrue);
+    final bridge = ScriptedBridge();
+    var failed = 14;
+    bridge.onRequest = (request) {
+      if (request['op'] != 'scan') return;
+      bridge.emit({
+        'id': request['id'],
+        'event': 'finished',
+        'command': 'codex scan',
+        'files_found': 147600,
+        'files_parsed': 1,
+        'files_failed': failed,
+        'cached_failures': 14,
+        'errors_omitted': 141093,
+        'errors': List.generate(
+          100,
+          (i) => {'path': 'skipped-$i', 'status': 'unsupported_format'},
+        ),
+      });
+      bridge.emit({'id': request['id'], 'event': 'done', 'cancelled': false});
+    };
+    final client = ResidentCollectorClient(
+      databaseFile: database,
+      settingsFile: settings,
+      start: (_, _) async {
+        bridge.emit({'event': 'bridge', 'state': 'connected'});
+        return bridge;
+      },
+    );
+    try {
+      final controller = RuntimeSessionController(
+        databaseFile: database,
+        settingsFile: settings,
+        collectorClient: client,
+      );
+      final first = await controller.refresh();
+      expect(
+        first.statusMessage,
+        'Scan finished. 0 sessions before filters. 1 file parsed. 14 files skipped after earlier failures.',
+      );
+      failed = 16;
+      final second = await controller.refresh();
+      expect(
+        second.statusMessage,
+        contains('2 files could not be parsed. See the log.'),
+      );
+      expect(second.statusMessage, isNot(contains('141093')));
+      final db = openFileBackedDatabase(database);
+      try {
+        final warnings = db.select(
+          "select details from logs where level='warning' and message='Session scan finished.'",
+        );
+        final details = jsonDecode(warnings.single['details'] as String) as Map;
+        expect(details['failed_this_scan'], 2);
+        expect(details['cached_failures'], 14);
+      } finally {
+        db.close();
+      }
+    } finally {
+      await client.dispose();
+      await deleteCollectorFixture(root);
+    }
+  });
+
   test('omitted summary diagnostics retain totals in logs and status', () async {
     final root = await Directory.systemTemp.createTemp('cxv194-omissions-');
     final database = File(p.join(root.path, 'viewer.sqlite'));
@@ -3587,7 +3658,7 @@ void main() {
       }
       expect(
         result.statusMessage,
-        contains('100 additional session collection errors omitted.'),
+        isNot(contains('session collection errors')),
       );
       expect(
         result.statusMessage,
@@ -3596,7 +3667,7 @@ void main() {
       expect(
         result.statusMessage,
         contains(
-          'Session root is unreachable. Check your Windows and WSL Codex paths in Settings, then run Refresh.',
+          'Session root is unreachable. Check your session paths in Settings, then run Refresh.',
         ),
       );
       expect(

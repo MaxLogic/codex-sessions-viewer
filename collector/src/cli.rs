@@ -852,6 +852,7 @@ pub(crate) fn print_report(
             "files_skipped": counts.files_skipped,
             "files_parsed": counts.files_parsed,
             "files_failed": counts.files_failed,
+            "cached_failures": counts.cached_failures,
             "sessions_missing": counts.sessions_missing,
             "persistence_flushes": counts.persistence_flushes,
             "cache_repair": report.cache_repair,
