@@ -29,7 +29,7 @@ import 'package:codex_sessions_viewer/src/ui/screens/settings_screen.dart';
 import 'package:codex_sessions_viewer/src/usage/usage_summary.dart';
 import 'package:codex_sessions_viewer/src/usage/usage_cost_projection.dart';
 import 'package:codex_sessions_viewer/src/utils/profiling.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 

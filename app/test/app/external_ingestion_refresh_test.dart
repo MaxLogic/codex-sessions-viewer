@@ -23,7 +23,7 @@ import 'package:codex_sessions_viewer/src/ui/widgets/session_detail_pane.dart';
 import 'package:codex_sessions_viewer/src/scanner/collector_process.dart';
 import 'package:codex_sessions_viewer/src/scanner/resident_collector_client.dart';
 import 'package:path/path.dart' as p;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqlite3/sqlite3.dart';
 

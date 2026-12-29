@@ -8,8 +8,9 @@ import 'package:codex_sessions_viewer/src/database/database_migrator.dart';
 import 'package:codex_sessions_viewer/src/ui/models/session_label_formatter.dart';
 import 'package:codex_sessions_viewer/src/ui/screens/sessions_screen.dart';
 import 'package:codex_sessions_viewer/src/usage/usage_summary.dart';
-import 'package:flutter/material.dart';
+import 'package:codex_sessions_viewer/src/window/window_state.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 
@@ -21,6 +22,15 @@ import '../test/support/test_environment.dart';
 Future<void> main() => TestEnvironment.testMain(_main);
 
 void _main() {
+  test('desktop window and monitor work areas are available', () async {
+    final manager = PluginAppWindowManager();
+    addTearDown(manager.dispose);
+    final frames = await const ScreenRetrieverDisplayProvider().visibleFrames();
+    expect(frames, isNotEmpty);
+    expect(manager.bounds.isEmpty, isFalse);
+    manager.startTracking(() {});
+  }, skip: !Platform.isWindows);
+
   test('core local workflows work together on fixtures', () async {
     final temp = await Directory.systemTemp.createTemp('csv_integration_');
     addTearDown(() => deleteCollectorFixture(temp));

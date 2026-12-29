@@ -4,7 +4,7 @@ import 'dart:ui' show Tristate;
 import 'package:codex_sessions_viewer/src/search/message_search.dart';
 import 'package:codex_sessions_viewer/src/ui/models/session_row_view_model.dart';
 import 'package:codex_sessions_viewer/src/ui/screens/context_search_screen.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 

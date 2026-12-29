@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../logging/structured_logger.dart';
 import '../widgets/svg_icon.dart';

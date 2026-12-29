@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Keeps draft input separate from the last valid, applied limit.
 class SessionProjectLimit extends StatefulWidget {
