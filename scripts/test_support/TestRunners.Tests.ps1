@@ -286,8 +286,8 @@ Describe 'Windows release gate in a disposable checkout' {
         }
         $text = Get-Content $script:buildLog -Raw
         $text | Should -Match 'invoked cargo build --locked --release --bins'
-        $text | Should -Match '(?m)^invoked flutter test\s*$'
-        $text | Should -Match 'invoked flutter test integration_test'
+        $text | Should -Match '(?m)^invoked flutter test --no-pub\s*$'
+        $text | Should -Match '(?m)^invoked flutter test integration_test --no-pub\s*$'
         $text | Should -Match 'invoked script checks .*codex-sessions-collector.exe'
         $text | Should -Match 'Test collector.*101'
         $text | Should -Match 'Run Flutter integration tests.*23'
