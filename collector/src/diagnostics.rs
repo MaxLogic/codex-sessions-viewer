@@ -685,10 +685,26 @@ fn replace_config(staged: &Path, target: &Path, backup: Option<&Path>) -> std::i
             reserved: *mut std::ffi::c_void,
         ) -> i32;
     }
-    let target: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-    let staged: Vec<u16> = staged.as_os_str().encode_wide().chain(Some(0)).collect();
-    let backup: Option<Vec<u16>> =
-        backup.map(|path| path.as_os_str().encode_wide().chain(Some(0)).collect());
+    // All three names are siblings. Canonicalizing their existing directory
+    // gives ReplaceFileW extended-length paths even for the as-yet absent
+    // backup, without following a link in the final component.
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()?;
+    let wide = |path: &Path| -> std::io::Result<Vec<u16>> {
+        let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(parent
+            .join(name)
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect())
+    };
+    let target = wide(target)?;
+    let staged = wide(staged)?;
+    let backup = backup.map(wide).transpose()?;
     // SAFETY: owned, nul-terminated UTF-16 buffers outlive this synchronous
     // call. ReplaceFile preserves the original ACL and moves the replaced file,
     // with its ACL, to the backup name; do not ignore ACL merge errors or fall

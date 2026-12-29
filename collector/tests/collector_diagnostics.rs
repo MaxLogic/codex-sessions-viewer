@@ -1066,6 +1066,32 @@ fn codex_computer_use_migration_keeps_discovered_helper_chain_and_cleanup_on_rem
 
 #[test]
 #[cfg(windows)]
+fn setup_preserves_backup_across_windows_path_limit() {
+    use std::os::windows::ffi::OsStrExt;
+    for length in [259usize, 260] {
+        let mut f = Fixture::new("claude");
+        let suffix = ".20261229T000000Z.collector-backup";
+        let base = f.config.as_os_str().encode_wide().count() + 1 + suffix.len();
+        // A deeper external sandbox already exercises extended paths.
+        let padding = length.saturating_sub(base).max(1);
+        let folder = f.temp.path().join("x".repeat(padding));
+        std::fs::create_dir(&folder).unwrap();
+        f.config = folder.join("harness.config");
+        let original = r#"{"other":"untouched"}"#;
+        std::fs::write(&f.config, original).unwrap();
+        let applied = f.run("setup", &["--apply"], 0);
+        let backup = std::path::Path::new(applied["backup"].as_str().unwrap());
+        assert_eq!(
+            backup.as_os_str().encode_wide().count(),
+            length.max(base + 1)
+        );
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), original);
+        assert_ne!(std::fs::read_to_string(&f.config).unwrap(), original);
+    }
+}
+
+#[test]
+#[cfg(windows)]
 fn codex_failed_config_replacement_rolls_back_new_and_existing_hooks_and_sidecar() {
     use std::os::windows::fs::OpenOptionsExt;
     for existing in [false, true] {
@@ -1188,7 +1214,13 @@ fn codex_replacement_preserves_explicit_windows_acl_owner_and_backup_permissions
         PROTECTED_DACL_SECURITY_INFORMATION,
     };
     fn security(path: &std::path::Path, protect: bool) -> String {
-        let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let name: Vec<u16> = path
+            .canonicalize()
+            .unwrap()
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
         let flags =
             OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
         let mut descriptor = std::ptr::null_mut();
