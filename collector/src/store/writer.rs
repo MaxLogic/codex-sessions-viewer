@@ -181,6 +181,7 @@ pub fn apply_session_batch(
         HashMap::new(),
         None,
         SubmissionProducer::Wire,
+        None,
     )
 }
 
@@ -247,6 +248,15 @@ pub fn apply_session_deltas(
     conn: &Connection,
     deltas: Vec<SessionDelta>,
 ) -> StoreResult<Vec<DeltaOutcome>> {
+    apply_deltas_with_metadata(conn, deltas, None)
+}
+
+pub(crate) fn apply_deltas_with_metadata(
+    conn: &Connection,
+    deltas: Vec<SessionDelta>,
+    mut metadata: Option<&mut FileMetadata>,
+) -> StoreResult<Vec<DeltaOutcome>> {
+    debug_assert!(metadata.is_none() || deltas.len() <= 1);
     let _phase = super::write_budget::write_phase("sessions");
     let _lease = super::write_lease::WriteLease::acquire(conn)?;
     let own_machine: Option<String> = conn
@@ -449,6 +459,9 @@ pub fn apply_session_deltas(
                     &now,
                     false,
                 )?;
+            }
+            if let Some(extra) = metadata.take() {
+                extra.try_join(conn, super::write_budget::UnitCost::Small { bytes })?;
             }
             super::write_budget::record_session_unit(started.elapsed());
             super::write_budget::record_session_shape(Some(session_shape(snapshot)));
@@ -694,12 +707,23 @@ pub fn apply_session_batch_with_checkpoints(
     records: HashMap<String, CheckpointRecord>,
     parse_options: Option<crate::resume::CheckpointOptions>,
 ) -> StoreResult<usize> {
+    apply_local_snapshots(conn, snapshots, records, parse_options, None)
+}
+
+pub(crate) fn apply_local_snapshots(
+    conn: &Connection,
+    snapshots: Vec<SessionSnapshot>,
+    records: HashMap<String, CheckpointRecord>,
+    parse_options: Option<crate::resume::CheckpointOptions>,
+    metadata: Option<&mut FileMetadata>,
+) -> StoreResult<usize> {
     apply_snapshots(
         conn,
         snapshots,
         records,
         parse_options,
         SubmissionProducer::LocalParser,
+        metadata,
     )
 }
 
@@ -709,7 +733,9 @@ fn apply_snapshots(
     mut records: HashMap<String, CheckpointRecord>,
     parse_options: Option<crate::resume::CheckpointOptions>,
     producer: SubmissionProducer,
+    mut metadata: Option<&mut FileMetadata>,
 ) -> StoreResult<usize> {
+    debug_assert!(metadata.is_none() || snapshots.len() == 1);
     let _phase = super::write_budget::write_phase("sessions");
     // Every original snapshot is validated: canonicalization in preparation
     // drops superseded snapshots, which may come from another machine.
@@ -970,6 +996,9 @@ fn apply_snapshots(
                     false,
                 )?;
             }
+            if let Some(extra) = metadata.take() {
+                extra.try_join(conn, unit.cost)?;
+            }
             let elapsed = start.elapsed();
             super::write_budget::record_session_unit(elapsed);
             super::write_budget::record_session_shape(Some(shape));
@@ -1039,9 +1068,12 @@ fn redundant_replay(
          where harness=?1 and source_type=?2 and file_size=?3
            and (message_count > ?4 or id <> ?5)"
     } else {
-        "select source_file_path, modified_utc, id, parser_version from sessions
-         where harness=?1 and source_type=?2 and file_size=?3
-           and message_count > ?4 and id in (select value from json_each(?5))"
+        // Drive the join from the small candidate list. With IN, SQLite
+        // can scan every session of the same source type under the lock.
+        "select s.source_file_path, s.modified_utc, s.id, s.parser_version
+         from json_each(?5) as candidate cross join sessions as s
+         where s.id=candidate.value and s.harness=?1 and s.source_type=?2
+           and s.file_size=?3 and s.message_count > ?4"
     })?;
     let keys = if anonymous {
         id.to_owned()
@@ -3504,6 +3536,128 @@ fn source_type_label(source_path: &str) -> &'static str {
     }
 }
 
+/// One parsed file's follow-up work. Resolution (including git and WSL)
+/// finishes before the writer starts. Only indexed, bounded lookups join it.
+pub(crate) struct FileMetadata {
+    applied: super::ApplySummary,
+    project: Option<ProjectHints>,
+    name: Option<ThreadName>,
+    status: Option<SourceStatus>,
+    bytes: u64,
+}
+
+impl FileMetadata {
+    pub fn new(
+        status: SourceStatus,
+        project: Option<ProjectHints>,
+        name: Option<ThreadName>,
+    ) -> StoreResult<Self> {
+        let bytes = serde_json::to_vec(&(&project, &name, &status))
+            .map_err(|e| StoreError::Io(std::io::Error::other(e)))?
+            .len() as u64;
+        Ok(Self {
+            status: Some(status),
+            project,
+            name,
+            bytes,
+            applied: Default::default(),
+        })
+    }
+
+    fn try_join(
+        &mut self,
+        conn: &Connection,
+        cost: super::write_budget::UnitCost,
+    ) -> StoreResult<()> {
+        use super::write_budget::{ADMIT_MAX_BYTES, UnitCost, current_budget, transaction_started};
+        let UnitCost::Small { bytes } = cost else {
+            return Ok(());
+        };
+        let Some(started) = transaction_started(conn) else {
+            return Ok(());
+        };
+        if started.elapsed() >= current_budget().soft / 2
+            || bytes.saturating_add(self.bytes) > ADMIT_MAX_BYTES
+            || self
+                .project
+                .as_ref()
+                .is_some_and(|p| p.sessions.len() > 1 || p.hints.len() > 1)
+        {
+            return Ok(());
+        }
+        let Some(status) = &self.status else {
+            return Ok(());
+        };
+        // A path may also be another row's alias. Keep unusual fan-out
+        // on the ordinary chunked path instead of extending the lock.
+        let many: bool = conn.prepare_cached(
+            "select exists(select 1 from sessions where harness=?1 and source_file_path=?2 limit 1 offset 4)
+                 or exists(select 1 from sessions where harness=?1 and source_file_unc_path=?2 limit 1 offset 4)"
+        )?.query_row(params![status.harness,status.path], |row| row.get(0))?;
+        if !many && started.elapsed() < current_budget().soft / 2 {
+            self.apply(conn, MetadataWrite::Session)?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self, conn: &Connection) -> StoreResult<super::ApplySummary> {
+        self.apply(conn, MetadataWrite::Separate)?;
+        Ok(self.applied)
+    }
+
+    fn apply(&mut self, conn: &Connection, mode: MetadataWrite) -> StoreResult<()> {
+        if let Some(hints) = self.project.take() {
+            self.applied.project_updates = project_hints_with(
+                mode,
+                conn,
+                &hints.harness,
+                &hints.sessions,
+                &hints.hints,
+                None,
+            )?;
+        }
+        if let Some(name) = self.name.take() {
+            self.applied.thread_names_changed = thread_names_with(mode, conn, &[name], None)?;
+        }
+        if let Some(status) = self.status.take() {
+            apply_source_statuses_with(conn, &[status], None, None, mode)?;
+            self.applied.statuses = 1;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MetadataWrite {
+    Separate,
+    Session,
+}
+
+impl MetadataWrite {
+    fn write<U>(
+        self,
+        conn: &Connection,
+        phase: &'static str,
+        max_units: usize,
+        plan: impl FnOnce() -> StoreResult<Vec<U>>,
+        mut apply: impl FnMut(U) -> StoreResult<()>,
+    ) -> StoreResult<()> {
+        match self {
+            Self::Separate => {
+                super::write_budget::write_planned(conn, phase, max_units, plan, apply)
+            }
+            Self::Session => {
+                debug_assert!(!conn.is_autocommit());
+                for unit in plan()? {
+                    super::write_budget::check_control()?;
+                    apply(unit)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// `_upsertScanStatusesOnly`, in its own transaction.
 pub fn apply_source_statuses(conn: &Connection, statuses: &[SourceStatus]) -> StoreResult<()> {
     apply_source_statuses_versioned(conn, statuses, None)
@@ -3579,7 +3733,13 @@ pub fn apply_scanned_source_statuses(
     unchanged: &[bool],
 ) -> StoreResult<()> {
     assert_eq!(statuses.len(), unchanged.len());
-    apply_source_statuses_with(conn, statuses, Some(unchanged), None)
+    apply_source_statuses_with(
+        conn,
+        statuses,
+        Some(unchanged),
+        None,
+        MetadataWrite::Separate,
+    )
 }
 
 pub(crate) fn apply_source_statuses_versioned(
@@ -3587,7 +3747,7 @@ pub(crate) fn apply_source_statuses_versioned(
     statuses: &[SourceStatus],
     version: Option<u32>,
 ) -> StoreResult<()> {
-    apply_source_statuses_with(conn, statuses, None, version)
+    apply_source_statuses_with(conn, statuses, None, version, MetadataWrite::Separate)
 }
 
 fn apply_source_statuses_with(
@@ -3595,6 +3755,7 @@ fn apply_source_statuses_with(
     statuses: &[SourceStatus],
     unchanged: Option<&[bool]>,
     version: Option<u32>,
+    mode: MetadataWrite,
 ) -> StoreResult<()> {
     enum StatusUnit {
         Row(String, SourceStatus, bool),
@@ -3628,7 +3789,7 @@ fn apply_source_statuses_with(
         );
     }
     let now = DartDateTime::now().to_iso8601();
-    super::write_budget::write_planned(
+    mode.write(
         conn,
         "statuses",
         500,
@@ -3807,6 +3968,15 @@ pub(crate) fn apply_thread_names_versioned(
     names: &[ThreadName],
     version: Option<u32>,
 ) -> StoreResult<usize> {
+    thread_names_with(MetadataWrite::Separate, conn, names, version)
+}
+
+fn thread_names_with(
+    mode: MetadataWrite,
+    conn: &Connection,
+    names: &[ThreadName],
+    version: Option<u32>,
+) -> StoreResult<usize> {
     let _phase = super::write_budget::write_phase("thread_names");
     let _lease = super::write_lease::WriteLease::acquire(conn)?;
     if names.is_empty() {
@@ -3814,7 +3984,7 @@ pub(crate) fn apply_thread_names_versioned(
     }
     let now = DartDateTime::now().to_iso8601();
     let changed = std::cell::RefCell::new(HashSet::new());
-    super::write_budget::write_planned(
+    mode.write(
         conn,
         "thread_names",
         500,
@@ -3905,6 +4075,24 @@ pub(crate) fn apply_project_hints_versioned(
     hints: &[ProjectHint],
     version: Option<u32>,
 ) -> StoreResult<usize> {
+    project_hints_with(
+        MetadataWrite::Separate,
+        conn,
+        harness,
+        sessions,
+        hints,
+        version,
+    )
+}
+
+fn project_hints_with(
+    mode: MetadataWrite,
+    conn: &Connection,
+    harness: &str,
+    sessions: &[SessionRef],
+    hints: &[ProjectHint],
+    version: Option<u32>,
+) -> StoreResult<usize> {
     let _phase = super::write_budget::write_phase("project_hints");
     let _lease = super::write_lease::WriteLease::acquire(conn)?;
     let resolver = ProjectResolver::new(
@@ -3924,7 +4112,7 @@ pub(crate) fn apply_project_hints_versioned(
     }
     let now = DartDateTime::now().to_iso8601();
     let mut changed = 0;
-    super::write_budget::write_planned(
+    mode.write(
         conn,
         "project_hints",
         250,

@@ -376,7 +376,7 @@ pub fn collect_coordinated(
                          flushes: &mut u64|
          -> StoreResult<()> {
             match gated(&mut gate, || {
-                apply_parsed_batch(store, &options.mapper, &parser_options, pending)
+                apply_parsed_batch(store, &options.mapper, &parser_options, pending, None)
             })? {
                 Some(count) => {
                     applied.sessions += count;
@@ -590,15 +590,28 @@ pub fn collect_file(
             }
         }
     }
-    let mut applied = ApplySummary {
-        sessions: apply_parsed_batch(store, mapper, options, parsed_files)?,
-        ..ApplySummary::default()
+    let mut metadata = if parsed_files.len() == 1 && statuses.len() == 1 {
+        Some(writer::FileMetadata::new(
+            statuses.pop().unwrap(),
+            None,
+            None,
+        )?)
+    } else {
+        None
     };
+    let sessions = apply_parsed_batch(store, mapper, options, parsed_files, metadata.as_mut())?;
     phases.mark("write session");
-    phases.mark("project hints");
-    writer::apply_source_statuses(&store.conn, &statuses)?;
+    let mut applied = if let Some(extra) = metadata {
+        extra.finish(&store.conn)?
+    } else {
+        writer::apply_source_statuses(&store.conn, &statuses)?;
+        ApplySummary {
+            statuses: statuses.len(),
+            ..Default::default()
+        }
+    };
     phases.mark("statuses");
-    applied.statuses = statuses.len();
+    applied.sessions = sessions;
     Ok(CollectReport {
         write_hold: holds.report(),
         counts,
@@ -614,6 +627,7 @@ fn apply_parsed_batch(
     mapper: &PathMapper,
     options: &ClaudeOptions,
     items: Vec<PreparedTranscript>,
+    mut metadata: Option<&mut writer::FileMetadata>,
 ) -> StoreResult<usize> {
     let mut snapshots = Vec::new();
     let mut records = std::collections::HashMap::new();
@@ -638,7 +652,8 @@ fn apply_parsed_batch(
         .iter()
         .map(|delta| delta.snapshot.source.clone())
         .collect();
-    let outcomes = writer::apply_session_deltas(&store.conn, deltas)?;
+    let outcomes =
+        writer::apply_deltas_with_metadata(&store.conn, deltas, metadata.as_deref_mut())?;
     let mut count = 0;
     for (source, outcome) in sources.into_iter().zip(outcomes) {
         if outcome == writer::DeltaOutcome::Applied {
@@ -660,11 +675,12 @@ fn apply_parsed_batch(
         snapshots.push(snapshot(&path, source_type, mapper, parsed.success));
     }
     if !snapshots.is_empty() {
-        count += writer::apply_session_batch_with_checkpoints(
+        count += writer::apply_local_snapshots(
             &store.conn,
             snapshots,
             records,
             Some((*options).into()),
+            metadata,
         )?;
     }
     Ok(count)
