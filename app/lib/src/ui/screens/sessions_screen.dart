@@ -3336,6 +3336,8 @@ class _SessionsEmptyState extends StatelessWidget {
         ? 'Only subagent sessions match the current filters.'
         : hasRows && hasActiveFilters
         ? 'No sessions match the current filters.'
+        : hasRows
+        ? 'No sessions match the default filters.'
         : 'No sessions found.';
     final body = isUnreachable
         ? 'Cached sessions remain visible when available. Check the configured path, then run Refresh.'
@@ -3343,7 +3345,9 @@ class _SessionsEmptyState extends StatelessWidget {
         ? 'The default Origin filter shows user sessions. Show all origins to inspect subagent sessions.'
         : hasRows && hasActiveFilters
         ? 'Try clearing filters or expanding the date range.'
-        : 'Check your Windows and WSL Codex paths in Settings, then run Refresh.';
+        : hasRows
+        ? 'Choose All time in the Time filter to see older sessions. Check More filters for archived sessions.'
+        : 'Check your session folders in Settings, then run Refresh.';
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
       child: Column(
@@ -3394,7 +3398,7 @@ class _SessionsEmptyState extends StatelessWidget {
                     icon: const AppSvgIcon(AppIcons.filterClear),
                     label: const Text('Clear filters'),
                   ),
-                ] else ...[
+                ] else if (!hasRows) ...[
                   const SizedBox(height: 12),
                   Wrap(
                     spacing: 8,

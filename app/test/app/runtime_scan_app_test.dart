@@ -3854,8 +3854,42 @@ void main() {
     );
 
     expect(find.text('No sessions found.'), findsOneWidget);
+    expect(
+      find.text('Check your session folders in Settings, then run Refresh.'),
+      findsOneWidget,
+    );
     expect(find.text('Refresh'), findsOneWidget);
     expect(find.text('Open Settings'), findsOneWidget);
+  });
+
+  testWidgets('default filters explain how to find older sessions', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SessionsScreen(
+          initialRows: [_row('Older session', SessionRowPlatform.linux)],
+          now: () => DateTime.utc(2026, 12, 29),
+        ),
+      ),
+    );
+
+    expect(find.text('No sessions match the default filters.'), findsOneWidget);
+    expect(find.textContaining('Choose All time'), findsOneWidget);
+    expect(find.text('Open Settings'), findsNothing);
+    await tester.tap(find.bySemanticsLabel('Time range filter'));
+    await tester.pumpAndSettle();
+    final allTime = find.ancestor(
+      of: find.text('All time').last,
+      matching: find.byWidgetPredicate(
+        (widget) => widget is CheckedPopupMenuItem,
+      ),
+    );
+    await tester.ensureVisible(allTime);
+    await tester.pumpAndSettle();
+    await tester.tap(allTime);
+    await tester.pumpAndSettle();
+    expect(find.text('Older session'), findsWidgets);
   });
 
   testWidgets('filters hiding rows show a clear-filters empty state', (
