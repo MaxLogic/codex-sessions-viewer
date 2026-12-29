@@ -46,6 +46,32 @@ arguments. The database stays on Windows; pass WSL roots as UNC paths. Relative
 roots and database paths are resolved to absolute paths before the hook is
 registered.
 
+## Backfill launch metadata
+
+Schema 35 adds the [transcript launch metadata](collectors/contract-v2.md#transcript-launch-metadata-schema-35).
+Open the upgraded viewer once to migrate its database. Then run the matching
+collector with the viewer's database and source configuration. For example,
+these commands rescan the configured Codex roots and the default Windows Claude projects folder:
+
+```powershell
+& $collector codex scan --force --json --db $database --settings $settings
+& $collector claude scan --force --json --db $database --settings $settings --claude-root "$env:USERPROFILE\.claude\projects"
+```
+
+Set `$database` and `$settings` to the viewer database and settings file. The
+Codex command uses the Windows and WSL roots configured in that settings file.
+Repeat `--claude-root` or `--claude-wsl-root` to include any other Claude source
+folders. For a collector-owned database, pass `--standalone` in place of
+`--db` so the collector applies the migration itself.
+
+The forced scans use the existing session identities and pick up new metadata
+even when the transcript bytes are unchanged. Sessions whose source has
+disappeared keep their existing history, with NULL for unavailable launch
+metadata. Check each JSON summary for `files_failed = 0` and
+`cancelled = false` before treating the configured roots as covered. Rerun
+affected roots after a failure or cancellation. Schema 35 adds the columns.
+Coverage comes from successful forced scans of the source roots.
+
 ### What setup changes
 
 - Codex: adds command hooks to `Stop` and `Interrupt` in the `hooks.json`
@@ -101,11 +127,18 @@ mean that the harness executable is on PATH or currently running.
 
 | Check | Behavior |
 | --- | --- |
-| Configuration | Readable roots, parseable harness configuration, expected hook registration. `hook_state` is `registered`, `different_arguments` (a managed hook exists with another executable path, roots or database) or `absent` |
+| Configuration | Readable roots, parseable harness configuration, expected hook registration. `hook_state` is `registered`, `different_arguments` (a changed executable path, roots, database or legacy Codex notify chain) or `absent` |
 | Database | Read-only schema, ownership and parser/cost writer-version agreement |
 | Queue/status | Pending and claimed work for the selected harness, last collection time, global pending uploads |
 | `--local-proof` | Ingest one synthetic session and message through the actual collector into a temporary standalone database, verify rows, then clean up |
 | `--check-hub` | Explicit authenticated read-only request to `/v1/verify`; no history upload or outbox drain |
+
+For legacy Codex notifications, `hook_registered` reports whether the collector
+appears in the chain. `hook_detail` lists executable names and flags missing
+local files specified by absolute path. Relative commands and network shares
+are left unchecked. Status follows up to 16 links without running commands
+or printing their arguments. Registration alone does not confirm delivery.
+Review the setup preview before migrating to lifecycle hooks.
 
 `last_scan_finished_utc` and pending uploads refer to the shared database.
 `last_collection_utc` is the timestamp of the latest parsed session for the

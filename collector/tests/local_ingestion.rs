@@ -1211,6 +1211,52 @@ fn replace_keeping_size_and_time(path: &Path, text: &str) {
 }
 
 #[test]
+fn refresh_prioritizes_new_failures_and_distinguishes_retried_files() {
+    let temp = TempDir::new("refresh-errors");
+    let db = viewer_database(&temp);
+    let home = support::codex_home(&temp, &["array_record.jsonl"]);
+    for n in 0..110 {
+        std::fs::write(
+            support::day_folder(&home).join(format!("{n}.txt")),
+            "ignored",
+        )
+        .unwrap();
+    }
+    let projects = temp.path().join("projects");
+    let folder = projects.join("example");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("broken.jsonl");
+    std::fs::write(&file, "{broken\n{}\n").unwrap();
+    for repeated in [0, 1] {
+        let output = support::scan(&db, &home, &["--json"]);
+        assert!(output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["files_failed"], 1);
+        if repeated == 0 {
+            assert!(
+                report["errors"][0]["path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("array_record.jsonl")
+            );
+        }
+        assert_eq!(report["repeated_failures"], repeated);
+        let output = collector()
+            .args(["claude", "scan", "--no-wsl-projects", "--json", "--db"])
+            .arg(&db)
+            .arg("--claude-root")
+            .arg(&projects)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["files_failed"], 1);
+        assert_eq!(report["repeated_failures"], repeated);
+        assert_eq!(report["cached_failures"], 0);
+    }
+}
+
+#[test]
 fn an_unchanged_malformed_rollout_is_not_read_again_until_it_changes() {
     let temp = TempDir::new("malformed-memo");
     let home = support::codex_home(&temp, &["malformed_line.jsonl"]);
@@ -1233,6 +1279,7 @@ fn an_unchanged_malformed_rollout_is_not_read_again_until_it_changes() {
         (Some(0), Some(1))
     );
     let message = first["errors"][0]["message"].clone();
+    assert_eq!(first["cached_failures"], 0);
 
     // Same size and time, now valid: the stored failure is reported unread.
     let file = support::day_folder(&home).join("malformed_line.jsonl");
@@ -1248,6 +1295,7 @@ fn an_unchanged_malformed_rollout_is_not_read_again_until_it_changes() {
         (Some(0), Some(1))
     );
     assert_eq!(unchanged["errors"][0]["message"], message);
+    assert_eq!(unchanged["cached_failures"], 1);
     assert_eq!(
         count(
             &open(&db),
@@ -2255,19 +2303,33 @@ fn parse_emits_contract_records_that_apply_like_a_scan() {
     assert_eq!(count(&conn, "select count(*) from messages"), 12);
     let mut scanned_content = support::content_snapshot_without_projects(&scanned);
     let mut applied_content = support::content_snapshot_without_projects(&applied_db);
-    // CXV-215-P2-02: parser cache identity is local metadata, absent from the
-    // public contract. Applying contract rows cannot claim known parser options.
+    // Parser receipts and producer authority are local metadata. The digest
+    // includes the writer's authority so an otherwise identical replay can clear it.
+    let digest = |content: &Value| content["sessions"][0]["content_hash"].clone();
+    assert_ne!(digest(&scanned_content), digest(&applied_content));
     for (content, parsed_locally) in [(&mut scanned_content, true), (&mut applied_content, false)] {
         for row in content["sessions"].as_array_mut().unwrap() {
-            let identity = row
-                .as_object_mut()
-                .unwrap()
-                .remove("parse_options_hash")
-                .unwrap();
+            let row = row.as_object_mut().unwrap();
+            let identity = row.remove("parse_options_hash").unwrap();
             assert_eq!(identity.is_string(), parsed_locally);
             if !parsed_locally {
                 assert!(identity.is_null());
             }
+            row.remove("content_hash");
+        }
+        let expected = if parsed_locally {
+            json!("local_parser")
+        } else {
+            Value::Null
+        };
+        for row in content["messages"].as_array_mut().unwrap() {
+            assert_eq!(
+                row.as_object_mut()
+                    .unwrap()
+                    .remove("provenance_producer")
+                    .unwrap(),
+                expected
+            );
         }
     }
     support::assert_same(&scanned_content, &applied_content);
@@ -3544,6 +3606,16 @@ fn a_wsl_reingest_reuses_only_a_project_a_resolver_found() {
             .map(|(path, name)| ((*path).to_owned(), (*name).to_owned()))
             .collect();
         codex::collect_file_with(&store, &options, &root, |paths| {
+            // A cold distro can take seconds. Another connection must
+            // already see this session and its current working directory.
+            let visible: String = open(&db)
+                .query_row(
+                    "select working_directory_display from sessions",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(visible, paths[0]);
             asked.borrow_mut().extend(paths.iter().cloned());
             paths
                 .iter()
@@ -4066,5 +4138,1174 @@ fn prepared_and_fallback_ingests_queue_one_reference_to_a_lossless_v2_snapshot()
             first,
             "unchanged fallback ingest must not replace the reference"
         );
+    }
+}
+
+#[test]
+fn launch_provenance_claude_distinguishes_cli_sdk_and_missing() {
+    let temp = TempDir::new("claude-launch-provenance");
+    let projects = temp.path().join("projects");
+    std::fs::create_dir(&projects).unwrap();
+    let project = projects.join("synthetic-project");
+    std::fs::create_dir(&project).unwrap();
+    let transcript = project.join("claude-launch.jsonl");
+    let db = viewer_database(&temp);
+
+    for entrypoint in [None, Some("cli"), Some("sdk-ts"), Some("t3-code")] {
+        let mut record = json!({
+            "type": "user", "sessionId": "launch-fixture",
+            "timestamp": "2026-09-24T10:00:00Z",
+            "message": {"role": "user", "content": "Synthetic input"}
+        });
+        if let Some(entrypoint) = entrypoint {
+            record["entrypoint"] = json!(entrypoint);
+        }
+        std::fs::write(&transcript, format!("{record}\n")).unwrap();
+        let output = collector()
+            .args(["claude", "scan", "--force", "--no-wsl-projects", "--db"])
+            .arg(&db)
+            .arg("--claude-root")
+            .arg(&projects)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        let conn = open(&db);
+        let marker: Option<String> = conn
+            .query_row(
+                "select launch_marker from sessions where harness='claude' and session_id='launch-fixture'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(marker.as_deref(), entrypoint);
+        assert_eq!(
+            provenance_rows(&conn)[0].2.as_deref(),
+            Some(match entrypoint {
+                Some("cli") => "typed",
+                Some("sdk-ts" | "t3-code") => "automated",
+                _ => "unknown",
+            })
+        );
+    }
+}
+
+#[test]
+fn launch_provenance_codex_distinguishes_tui_exec_and_missing_turns() {
+    let temp = TempDir::new("codex-launch-provenance");
+    let home = support::codex_home(&temp, &[]);
+    let transcript = support::day_folder(&home).join("rollout-launch.jsonl");
+    let db = viewer_database(&temp);
+
+    for (originator, source, trigger) in [
+        ("codex_cli_rs", "cli", "user"),
+        ("codex_exec", "exec", "exec"),
+        ("T3 Code", "vscode", "user"),
+    ] {
+        let lines = [
+            json!({"type":"session_meta","timestamp":"2026-09-24T10:00:00Z",
+                   "payload":{"id":"launch-fixture","originator":originator,"source":source}}),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"one",
+                   "turn_attribution":{"turn_id":"one","turn_trigger":trigger}}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Synthetic input"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user",
+                   "content":[{"type":"input_text","text":"Synthetic input"}]}}),
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"one"}}),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"two"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Synthetic input"}}),
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"two"}}),
+            json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":"three",
+                   "turn_attribution":{"turn_id":"three","turn_trigger":"queue"}}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user",
+                   "content":[{"type":"input_text","text":"Synthetic input"}]}}),
+            json!({"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"three"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Outside a turn"}}),
+        ];
+        let content: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(&transcript, content).unwrap();
+        let output = support::scan(&db, &home, &["--force"]);
+        assert!(output.status.success(), "{:?}", output);
+        let conn = open(&db);
+        let session: (String, String) = conn
+            .query_row(
+                "select launch_marker, launch_originator from sessions where harness='codex' and session_id='launch-fixture'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(session, (source.to_owned(), originator.to_owned()));
+        assert_eq!(
+            provenance_rows(&conn)[0].2.as_deref(),
+            Some(if source == "cli" {
+                "unknown"
+            } else {
+                "automated"
+            })
+        );
+        let mut query = conn
+            .prepare(
+                "select m.turn_trigger from messages m join sessions s on m.session_id=s.id
+             where s.session_id='launch-fixture' and m.author_type='user' order by m.message_index",
+            )
+            .unwrap();
+        let triggers = query
+            .query_map([], |row| row.get::<_, Option<String>>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            triggers,
+            [
+                Some(trigger.to_owned()),
+                None,
+                Some("queue".to_owned()),
+                None
+            ]
+        );
+        let session_id: String = conn
+            .query_row(
+                "select id from sessions where harness='codex' and session_id='launch-fixture'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let rebuilt = codex_sessions_collector::hub_snapshot::build(
+            &conn,
+            &session_id,
+            codex_sessions_collector::hub_snapshot::Children::Include,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rebuilt.session.launch_marker.as_deref(), Some(source));
+        assert_eq!(
+            rebuilt.session.launch_originator.as_deref(),
+            Some(originator)
+        );
+        assert_eq!(
+            rebuilt
+                .messages
+                .iter()
+                .map(|message| message.turn_trigger.clone())
+                .collect::<Vec<_>>(),
+            triggers
+        );
+    }
+}
+
+type SubmissionEvidenceRow = (Option<String>, Option<String>, Option<String>);
+
+fn provenance_rows(conn: &Connection) -> Vec<SubmissionEvidenceRow> {
+    conn.prepare(
+        "select m.submission_evidence, m.turn_trigger, o.submission_origin
+         from messages m join message_submission_origins o on o.message_id=m.id
+         where m.author_type='user' order by m.message_index",
+    )
+    .unwrap()
+    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+fn synthetic_rollout(file: &Path, append: bool, records: &[Value]) {
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(append)
+        .truncate(!append)
+        .open(file)
+        .unwrap();
+    for record in records {
+        writeln!(f, "{record}").unwrap();
+    }
+}
+
+fn terminal_meta() -> Value {
+    json!({"type":"session_meta","payload":{"id":"submission-proof","originator":"codex-tui","source":"cli"}})
+}
+
+fn turn_start(id: &str, trigger: Option<&str>) -> Value {
+    json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":id,
+        "turn_attribution":{"turn_id":id,"turn_trigger":trigger}}})
+}
+
+fn codex_input(text: &str, kind: &str) -> Value {
+    json!({"type":"response_item","payload":{"type":"message","role":"user",
+        "content":[{"type":"input_text","text":text}],
+        "internal_chat_message_metadata_passthrough":{"content_item_kinds":[kind]}}})
+}
+
+#[test]
+fn submission_provenance_claude_uses_each_record_in_a_single_session() {
+    let temp = TempDir::new("mixed-entrypoint");
+    let projects = temp.path().join("projects");
+    let project = projects.join("synthetic");
+    std::fs::create_dir_all(&project).unwrap();
+    let transcript = project.join("proof.jsonl");
+    let db = viewer_database(&temp);
+    let rows = [Some("cli"), Some("sdk-ts"), None].map(|marker| {
+        let mut row = json!({"type":"user","sessionId":"mixed","message":{"role":"user","content":"Identical input"}});
+        if let Some(marker) = marker { row["entrypoint"] = json!(marker); }
+        row
+    });
+    synthetic_rollout(&transcript, false, &rows);
+    let result = collector()
+        .args(["claude", "scan", "--force", "--no-wsl-projects", "--db"])
+        .arg(&db)
+        .arg("--claude-root")
+        .arg(&projects)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        provenance_rows(&open(&db)),
+        [
+            (Some("cli".into()), None, Some("typed".into())),
+            (Some("sdk-ts".into()), None, Some("automated".into())),
+            (None, None, Some("unknown".into())),
+        ]
+    );
+}
+
+#[test]
+fn submission_provenance_marks_steered_heartbeat_across_checkpoint() {
+    let temp = TempDir::new("steered-heartbeat");
+    let db = viewer_database(&temp);
+    let home = support::codex_home(&temp, &[]);
+    let file = support::day_folder(&home).join("rollout-heartbeat.jsonl");
+    synthetic_rollout(
+        &file,
+        false,
+        &[
+            terminal_meta(),
+            turn_start("a", Some("user")),
+            json!({"type":"event_msg","payload":{"type":"exec_command_end","padding":"x".repeat(1_100_000)}}),
+            codex_input("Synthetic prompt", "user.text"),
+        ],
+    );
+    assert!(support::scan(&db, &home, &[]).status.success());
+    synthetic_rollout(
+        &file,
+        true,
+        &[
+            codex_input("Scheduled heartbeat", "user.heartbeat"),
+            codex_input("Unclassified steering", "user.text"),
+        ],
+    );
+    assert!(support::scan(&db, &home, &[]).status.success());
+    let conn = open(&db);
+    assert_eq!(
+        count(
+            &conn,
+            "select count(*) from session_parse_checkpoints where steps_since_full=1"
+        ),
+        1
+    );
+    assert_eq!(
+        provenance_rows(&conn),
+        [
+            (
+                Some("user.text".into()),
+                Some("user".into()),
+                Some("unknown".into())
+            ),
+            (
+                Some("user.heartbeat".into()),
+                Some("user".into()),
+                Some("automated".into())
+            ),
+            (
+                Some("user.text".into()),
+                Some("user".into()),
+                Some("unknown".into())
+            ),
+        ]
+    );
+}
+
+#[test]
+fn submission_provenance_keeps_same_text_in_separate_turns() {
+    for trigger in [Some("user"), None] {
+        let temp = TempDir::new("equal-turn-prompts");
+        let db = viewer_database(&temp);
+        let home = support::codex_home(&temp, &[]);
+        let file = support::day_folder(&home).join("rollout-repeat.jsonl");
+        let echo =
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Same input"}});
+        synthetic_rollout(
+            &file,
+            false,
+            &[
+                terminal_meta(),
+                turn_start("one", trigger),
+                json!({"type":"event_msg","payload":{"type":"exec_command_end","padding":"x".repeat(1_100_000)}}),
+                echo.clone(),
+                codex_input("Same input", "user.text"),
+                json!({"type":"event_msg","payload":{"type":"turn_complete","turn_id":"one"}}),
+            ],
+        );
+        assert!(support::scan(&db, &home, &[]).status.success());
+        synthetic_rollout(
+            &file,
+            true,
+            &[
+                turn_start("two", trigger),
+                echo.clone(),
+                codex_input("Same input", "user.text"),
+            ],
+        );
+        assert!(support::scan(&db, &home, &[]).status.success());
+        let conn = open(&db);
+        assert_eq!(
+            count(
+                &conn,
+                "select count(*) from session_parse_checkpoints where steps_since_full=1"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "select count(*) from messages where author_type='user'"
+            ),
+            2,
+            "{trigger:?}"
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "select count(*) from messages where raw_type='user_message'"
+            ),
+            0
+        );
+        assert!(support::scan(&db, &home, &["--force"]).status.success());
+        assert_eq!(
+            count(
+                &conn,
+                "select count(*) from messages where author_type='user'"
+            ),
+            2
+        );
+    }
+}
+
+#[test]
+fn submission_provenance_legacy_context_does_not_duplicate_a_user_echo() {
+    let temp = TempDir::new("legacy-echo");
+    let home = support::codex_home(&temp, &[]);
+    let db = viewer_database(&temp);
+    synthetic_rollout(
+        &support::day_folder(&home).join("rollout-legacy.jsonl"),
+        false,
+        &[
+            json!({"type":"session_meta","payload":{"id":"legacy","source":{"internal":"tool"}}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Same input"}}),
+            json!({"type":"turn_context","payload":{"model":"model-a"}}),
+            codex_input("Same input", "user.text"),
+        ],
+    );
+    assert!(support::scan(&db, &home, &[]).status.success());
+    let conn = open(&db);
+    assert_eq!(
+        count(
+            &conn,
+            "select count(*) from sessions where launch_marker='internal'"
+        ),
+        1
+    );
+    assert_eq!(
+        provenance_rows(&conn),
+        [(Some("user.text".into()), None, Some("unknown".into()))]
+    );
+}
+
+#[test]
+fn submission_provenance_uses_base_snapshot_replacement_for_schema34_replay() {
+    use codex_sessions_collector::hub_snapshot::{self, Children};
+    let temp = TempDir::new("old-wire-local");
+    let db = viewer_database(&temp);
+    let home = support::codex_home(&temp, &[]);
+    let file = support::day_folder(&home).join("rollout-replay.jsonl");
+    synthetic_rollout(
+        &file,
+        false,
+        &[
+            terminal_meta(),
+            turn_start("a", Some("user")),
+            codex_input("Synthetic prompt", "user.text"),
+        ],
+    );
+    assert!(support::scan(&db, &home, &["--force"]).status.success());
+    let conn = open(&db);
+    let mut wire = serde_json::to_value(Envelope::new(Record::SessionSnapshot(Box::new(
+        hub_snapshot::build(&conn, "session:submission-proof", Children::Include)
+            .unwrap()
+            .unwrap(),
+    ))))
+    .unwrap();
+    support::strip_submission_provenance(&mut wire);
+    let replay = temp.path().join("schema34-wire.jsonl");
+    std::fs::write(&replay, format!("{wire}\n")).unwrap();
+    let result = collector()
+        .args(["apply", "--db"])
+        .arg(&db)
+        .arg("--input")
+        .arg(&replay)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        count(
+            &conn,
+            "select count(*) from sessions where launch_marker is null"
+        ),
+        1
+    );
+    assert_eq!(
+        provenance_rows(&conn),
+        [(None, None, Some("unknown".into()))]
+    );
+    assert!(support::scan(&db, &home, &["--force"]).status.success());
+    assert_eq!(
+        count(
+            &conn,
+            "select count(*) from sessions where launch_marker='cli' and launch_originator='codex-tui'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "select count(*) from messages where provenance_producer='local_parser'"
+        ),
+        1
+    );
+    assert_eq!(
+        provenance_rows(&conn),
+        [(
+            Some("user.text".into()),
+            Some("user".into()),
+            Some("unknown".into())
+        )]
+    );
+}
+
+#[test]
+fn submission_provenance_claude_allowlists_prompt_shapes() {
+    use codex_sessions_collector::claude;
+    use codex_sessions_collector::claude::parser::{
+        ClaudeOptions, ClaudeTranscript, parse_transcript,
+    };
+    use codex_sessions_collector::path_mapping::PathMapper;
+    use codex_sessions_collector::store::{OwnerMode, Store};
+
+    let temp = TempDir::new("claude-submission-shapes");
+    let file = temp.path().join("shapes.jsonl");
+    let mut records = Vec::new();
+    let mut expected = Vec::new();
+    let db = viewer_database(&temp);
+    let store = Store::open(&db, OwnerMode::Viewer).unwrap();
+    let mapper = PathMapper::new("");
+    let apply = |path: &Path, parsed: ClaudeTranscript| {
+        let path = path.to_str().unwrap();
+        let id = codex_sessions_collector::store::writer::session_row_id(
+            "claude",
+            parsed.session.session_id.as_deref(),
+            path,
+        );
+        let report = claude::collect_file(
+            &store,
+            Path::new(path),
+            SourceType::native(),
+            &mapper,
+            &ClaudeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.counts.files_parsed, 1);
+        id
+    };
+    let typed = |id: &str, at: &str| {
+        store
+            .conn
+            .query_row(
+                "select exists(select 1 from messages m
+             join message_submission_origins o on m.id=o.message_id
+             where m.session_id=? and m.created_at_utc=? and o.submission_origin='typed')",
+                [id, at],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+    };
+    let original = json!({"type":"user","entrypoint":"sdk-ts","isCompactSummary":true,
+        "isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"Generated summary"}});
+    records.push(original);
+    for (kind, role, content, prompt) in [
+        ("user", "user", json!("Prompt"), true),
+        (
+            "user",
+            "user",
+            json!([{"type":"text","text":"Prompt"}]),
+            true,
+        ),
+        (
+            "user",
+            "user",
+            json!([{"type":"text","text":"Prompt"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]),
+            true,
+        ),
+        (
+            "user",
+            "user",
+            json!([{"type":"text","text":"Tool callback"},{"type":"tool_result","content":"Result"}]),
+            false,
+        ),
+        (
+            "user",
+            "user",
+            json!([{"type":"text","text":"Generated"},{"type":"future"}]),
+            false,
+        ),
+        (
+            "user",
+            "user",
+            json!("<local-command-stdout>Output</local-command-stdout>"),
+            false,
+        ),
+        (
+            "user",
+            "user",
+            json!("<command-name>/clear</command-name>"),
+            false,
+        ),
+        (
+            "user",
+            "user",
+            json!("<system-reminder>Hook output</system-reminder>"),
+            false,
+        ),
+        (
+            "user",
+            "user",
+            json!("<task-notification>Finished</task-notification>"),
+            false,
+        ),
+        (
+            "user",
+            "user",
+            json!("[Request interrupted by user for tool use]"),
+            false,
+        ),
+        ("user", "assistant", json!("Wrong role"), false),
+        (
+            "assistant",
+            "assistant",
+            json!([{"type":"text","text":"Response"}]),
+            false,
+        ),
+    ] {
+        for entrypoint in [Some("cli"), Some("sdk-ts"), Some("t3-code"), None] {
+            for (field, value, generated) in [
+                ("isMeta", json!(false), false),
+                ("isMeta", json!(true), true),
+                ("isCompactSummary", json!(true), true),
+                ("isVisibleInTranscriptOnly", json!(true), true),
+                ("isSidechain", json!(true), true),
+                ("queueTranscriptOnly", json!(true), true),
+                ("sourceToolAssistantUUID", json!("synthetic"), true),
+                ("toolUseResult", json!(true), true),
+                ("origin", json!({"kind":"human"}), false),
+                ("origin", json!({"kind":"task-notification"}), true),
+                ("turnOrigin", json!("task-notification"), true),
+                ("textNotTyped", json!(false), false),
+                ("textNotTyped", json!(true), true),
+                ("textNotTyped", json!(null), true),
+                ("handedOff", json!(false), false),
+                ("handedOff", json!(true), true),
+                ("promptSource", json!("typed"), false),
+                ("promptSource", json!("sdk"), true),
+                ("promptSource", json!("system"), true),
+                ("promptSource", json!(null), true),
+                ("wakeupSource", json!("schedule_wakeup"), true),
+                ("wakeupSource", json!(null), true),
+                ("isVirtual", json!(true), true),
+                ("queueSkipAttachments", json!(true), true),
+                ("scheduledTaskId", json!("synthetic"), true),
+            ] {
+                let tag = format!("shape-{}", records.len());
+                let mut record = json!({"type":kind, "sessionId":"shapes",
+                    "timestamp":"2026-09-24T10:00:00Z",
+                    "message":{"role":role,"content":content}});
+                if let Some(entrypoint) = entrypoint {
+                    record["entrypoint"] = json!(entrypoint);
+                }
+                record[field] = value;
+                let index = records.len();
+                let at = format!("2026-09-24T10:00:{:02}.{:03}Z", index / 1000, index % 1000);
+                record["timestamp"] = json!(at);
+                expected.push((tag, at, prompt && !generated && entrypoint == Some("cli")));
+                records.push(record);
+            }
+        }
+    }
+    synthetic_rollout(&file, false, &records);
+    let parsed = parse_transcript(file.to_str().unwrap(), &ClaudeOptions::default()).unwrap();
+    assert_eq!(parsed.session.launch_marker.as_deref(), Some("cli"));
+    let id = apply(&file, parsed);
+    for (tag, at, expected_typed) in expected {
+        assert_eq!(typed(&id, &at), expected_typed, "{tag}");
+    }
+    assert!(
+        count(
+            &store.conn,
+            "select count(*) from messages
+        where json_extract(claude_native_metadata, '$.textNotTyped')=1"
+        ) > 0
+    );
+    let rebuilt = codex_sessions_collector::hub_snapshot::build(
+        &store.conn,
+        &id,
+        codex_sessions_collector::hub_snapshot::Children::Include,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(rebuilt.messages.iter().any(|row| {
+        row.claude_native_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("textNotTyped"))
+            == Some(&json!(true))
+    }));
+
+    // Keep agentId separate from the isSidechain rows above. Together
+    // they establish agent identity for the entire transcript.
+    let mut agent_prompt = records[1].clone();
+    agent_prompt["agentId"] = json!("synthetic");
+    synthetic_rollout(&file, false, &[agent_prompt]);
+    let parsed = parse_transcript(file.to_str().unwrap(), &ClaudeOptions::default()).unwrap();
+    assert_eq!(parsed.session.launch_marker, None);
+    let id = apply(&file, parsed);
+    assert!(!typed(&id, records[1]["timestamp"].as_str().unwrap()));
+
+    for launch in [Some("sdk-ts"), Some("t3-code"), None] {
+        let mut first = records[1].clone();
+        match launch {
+            Some(entrypoint) => first["entrypoint"] = json!(entrypoint),
+            None => {
+                first.as_object_mut().unwrap().remove("entrypoint");
+            }
+        }
+        synthetic_rollout(&file, false, &[first, records[1].clone()]);
+        let parsed = parse_transcript(file.to_str().unwrap(), &ClaudeOptions::default()).unwrap();
+        assert_eq!(parsed.session.launch_marker.as_deref(), launch);
+        let id = apply(&file, parsed);
+        assert!(!typed(&id, records[1]["timestamp"].as_str().unwrap()));
+    }
+
+    let parent = temp.path().join("subagents");
+    std::fs::create_dir(&parent).unwrap();
+    let agent = parent.join("agent-isolated.jsonl");
+    synthetic_rollout(&agent, false, &[records[1].clone()]);
+    let parsed = parse_transcript(agent.to_str().unwrap(), &ClaudeOptions::default()).unwrap();
+    assert_eq!(parsed.session.launch_marker, None);
+    let id = apply(&agent, parsed);
+    assert!(!typed(&id, records[1]["timestamp"].as_str().unwrap()));
+}
+
+#[test]
+fn submission_provenance_codex_allowlists_no_untrusted_turns() {
+    let temp = TempDir::new("codex-submission-shapes");
+    let db = viewer_database(&temp);
+    let home = support::codex_home(&temp, &[]);
+    let file = support::day_folder(&home).join("rollout-turn-shapes.jsonl");
+    let turns: Vec<_> = [Some("user"), Some("user"), None, Some("automation")]
+        .into_iter()
+        .flat_map(|trigger| {
+            ["user.text", "user.heartbeat", "user.image"].map(|kind| (trigger, kind))
+        })
+        .enumerate()
+        .map(|(n, (trigger, kind))| {
+            let id = format!("turn-{n}");
+            let mut input = codex_input(&format!("Input {n}"), kind);
+            input["payload"]["internal_chat_message_metadata_passthrough"]["turn_id"] = json!(id);
+            (
+                [
+                    turn_start(&id, trigger),
+                    input,
+                    json!({"type":"event_msg","payload":{
+                "type":"turn_complete","turn_id":id}}),
+                ],
+                (
+                    Some(kind.to_owned()),
+                    trigger.map(str::to_owned),
+                    Some(
+                        if trigger == Some("automation") || kind == "user.heartbeat" {
+                            "automated"
+                        } else {
+                            "unknown"
+                        }
+                        .to_owned(),
+                    ),
+                ),
+            )
+        })
+        .collect();
+    let mut records = vec![
+        terminal_meta(),
+        json!({"type":"event_msg","payload":{"type":"exec_command_end","padding":"x".repeat(1_100_000)}}),
+    ];
+    records.extend(turns[0].0.clone());
+    synthetic_rollout(&file, false, &records);
+    assert!(support::scan(&db, &home, &[]).status.success());
+    // The appended turns share the old TUI header, as in app-server resume.
+    let appended: Vec<_> = turns[1..]
+        .iter()
+        .flat_map(|(records, _)| records.clone())
+        .collect();
+    synthetic_rollout(&file, true, &appended);
+    assert!(support::scan(&db, &home, &[]).status.success());
+    let conn = open(&db);
+    assert_eq!(
+        count(
+            &conn,
+            "select count(*) from session_parse_checkpoints where steps_since_full=1"
+        ),
+        1
+    );
+    let expected: Vec<_> = turns.into_iter().map(|(_, row)| row).collect();
+    assert_eq!(provenance_rows(&conn), expected);
+    assert!(support::scan(&db, &home, &["--force"]).status.success());
+    assert_eq!(provenance_rows(&conn), expected);
+}
+
+#[test]
+fn submission_provenance_native_markers_override_cli_launch_inference() {
+    use codex_sessions_collector::claude::parser::{ClaudeOptions, parse_transcript};
+
+    let temp = TempDir::new("claude-native-markers");
+    let file = temp.path().join("native.jsonl");
+    let prompt = |entrypoint| {
+        json!({"type":"user","entrypoint":entrypoint,
+        "message":{"role":"user","content":"Synthetic prompt"}})
+    };
+    for (field, value) in [
+        ("textNotTyped", json!(true)),
+        ("handedOff", json!(true)),
+        ("promptSource", json!("sdk")),
+        ("promptSource", json!("system")),
+        ("wakeupSource", json!("schedule_wakeup")),
+    ] {
+        let mut generated = prompt("cli");
+        generated[field] = value;
+        synthetic_rollout(&file, false, &[generated, prompt("sdk-ts")]);
+        let parsed = parse_transcript(file.to_str().unwrap(), &ClaudeOptions::default()).unwrap();
+        assert_eq!(
+            parsed.session.launch_marker.as_deref(),
+            Some("sdk-ts"),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn submission_provenance_codex_wire_labels_cannot_type_a_row() {
+    use codex_sessions_collector::store::{OwnerMode, Store};
+
+    let temp = TempDir::new("codex-wire-origin");
+    let db = viewer_database(&temp);
+    let store = Store::open(&db, OwnerMode::Viewer).unwrap();
+    for (version, evidence) in [
+        (1, None),
+        (2, None),
+        (2, Some("user.text")),
+        (2, Some("user.heartbeat")),
+        (2, Some(r#"["user.text","user.heartbeat"]"#)),
+    ] {
+        let snapshot = support::sample_snapshot("codex-wire");
+        let mut wire =
+            serde_json::to_value(Envelope::new(Record::SessionSnapshot(Box::new(snapshot))))
+                .unwrap();
+        wire["version"] = json!(version);
+        let row = &mut wire["record"]["messages"][0];
+        row["submission_origin"] = json!("typed");
+        if let Some(evidence) = evidence {
+            row["submission_evidence"] = json!(evidence);
+            row["turn_trigger"] = json!("user");
+            row["claude_prompt_shape"] = json!(true);
+            row["claude_native_metadata"] = json!({});
+        }
+        let envelope = contract::parse_line(&wire.to_string()).unwrap();
+        let reencoded = serde_json::to_value(&envelope).unwrap();
+        assert!(
+            reencoded["record"]["messages"][0]
+                .get("submission_origin")
+                .is_none()
+        );
+        store.apply(vec![envelope]).unwrap();
+        let rows = provenance_rows(&store.conn);
+        let expected = if evidence.is_some_and(|kind| kind.contains("user.heartbeat")) {
+            "automated"
+        } else {
+            "unknown"
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2.as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn submission_provenance_all_wire_cases_are_ineligible_locally() {
+    use codex_sessions_collector::store::{OwnerMode, Store};
+
+    let temp = TempDir::new("wire-authority");
+    let db = viewer_database(&temp);
+    let store = Store::open(&db, OwnerMode::Viewer).unwrap();
+    let cases = support::submission_wire_cases();
+    store
+        .apply(
+            cases
+                .iter()
+                .map(|wire| contract::parse_line(&wire.to_string()).unwrap())
+                .collect(),
+        )
+        .unwrap();
+    assert_eq!(
+        count(&store.conn, "select count(*) from messages"),
+        cases.len() as i64
+    );
+    assert_eq!(
+        count(
+            &store.conn,
+            "select count(*) from messages where provenance_producer is not null"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &store.conn,
+            "select count(*) from message_submission_origins where submission_origin='typed'"
+        ),
+        0
+    );
+}
+
+#[test]
+fn submission_provenance_sidechain_applies_to_the_whole_transcript() {
+    use codex_sessions_collector::claude::{collect_file, parser::ClaudeOptions};
+    use codex_sessions_collector::path_mapping::PathMapper;
+    use codex_sessions_collector::store::{OwnerMode, Store};
+
+    let prompt = json!({"type":"user","sessionId":"mixed-sidechain","entrypoint":"cli",
+        "message":{"role":"user","content":"Synthetic prompt"}});
+    let agent = json!({"type":"assistant","sessionId":"mixed-sidechain","agentId":"worker",
+        "isSidechain":true,"message":{"role":"assistant","content":"reply"}});
+    for order in ["before", "after", "append"] {
+        let temp = TempDir::new("sidechain");
+        let path = temp.path().join("mixed.jsonl");
+        let db = temp.path().join("store.sqlite");
+        let store = Store::open(&db, OwnerMode::Standalone).unwrap();
+        codex_sessions_collector::hub_client::enable_for_collection(
+            &db,
+            OwnerMode::Standalone,
+            "http://127.0.0.1:9",
+        )
+        .unwrap();
+        let ingest = |path: &Path| {
+            collect_file(
+                &store,
+                path,
+                SourceType::native(),
+                &PathMapper::new(""),
+                &ClaudeOptions::default(),
+            )
+            .unwrap()
+        };
+        let typed = || {
+            count(
+                &store.conn,
+                "select count(*) from message_submission_origins where submission_origin='typed'",
+            )
+        };
+        match order {
+            "before" => synthetic_rollout(&path, false, &[agent.clone(), prompt.clone()]),
+            "after" => synthetic_rollout(&path, false, &[prompt.clone(), agent.clone()]),
+            _ => {
+                synthetic_rollout(
+                    &path,
+                    false,
+                    &[
+                        prompt.clone(),
+                        json!({"type":"summary","padding":"x".repeat(1_100_000)}),
+                    ],
+                );
+                let first = if cfg!(windows) {
+                    path.with_file_name("MIXED.jsonl")
+                } else {
+                    path.clone()
+                };
+                ingest(&first);
+                assert_eq!(typed(), 1);
+                assert_eq!(store.conn.execute("delete from collector_upload_outbox where record_key='session:claude:session:mixed-sidechain'", []).unwrap(), 1);
+                assert_eq!(
+                    count(
+                        &store.conn,
+                        "select count(*) from session_parse_checkpoints"
+                    ),
+                    1
+                );
+                synthetic_rollout(&path, true, std::slice::from_ref(&agent));
+            }
+        }
+        ingest(&path);
+        assert_eq!(typed(), 0, "{order}");
+        if order == "append" {
+            assert_eq!(
+                count(
+                    &store.conn,
+                    "select count(*) from collector_upload_outbox where record_key='session:claude:session:mixed-sidechain'"
+                ),
+                1
+            );
+        }
+        assert_eq!(
+            count(
+                &store.conn,
+                "select count(*) from sessions where thread_source='subagent' and launch_marker is null"
+            ),
+            1,
+            "{order}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn submission_provenance_windows_subagent_directory_alias_never_types() {
+    use codex_sessions_collector::claude::{collect_file, parser::ClaudeOptions};
+    use codex_sessions_collector::path_mapping::PathMapper;
+    use codex_sessions_collector::store::{OwnerMode, Store};
+
+    let temp = TempDir::new("subagent-case");
+    let lower = temp.path().join("subagents").join("agent-fixture.jsonl");
+    let upper = temp.path().join("SUBAGENTS").join("agent-fixture.jsonl");
+    std::fs::create_dir(lower.parent().unwrap()).unwrap();
+    synthetic_rollout(
+        &lower,
+        false,
+        &[json!({"type":"user","sessionId":"subagent-case",
+        "entrypoint":"cli","message":{"role":"user","content":"Synthetic prompt"}})],
+    );
+    assert_eq!(lower.canonicalize().unwrap(), upper.canonicalize().unwrap());
+    let dotted = temp.path().join("subagents.").join("agent-fixture.jsonl");
+    let alias = temp.path().join("alias");
+    let created = support::test_command("cmd")
+        .creation_flags(0x08000000)
+        .args(["/c", "mklink", "/J"])
+        .arg(&alias)
+        .arg(lower.parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+    let linked = alias.join("agent-fixture.jsonl");
+
+    for (name, path, source_type, expected) in [
+        ("win-lower", &lower, SourceType::Windows, 0),
+        ("win-upper", &upper, SourceType::Windows, 0),
+        ("win-dot", &dotted, SourceType::Windows, 0),
+        ("win-junction", &linked, SourceType::Windows, 0),
+        ("wsl-lower", &lower, SourceType::Wsl, 0),
+        ("wsl-upper", &upper, SourceType::Wsl, 1),
+    ] {
+        let db = temp.path().join(format!("{name}.sqlite"));
+        let store = Store::open(&db, OwnerMode::Standalone).unwrap();
+        let report = collect_file(
+            &store,
+            path,
+            source_type,
+            &PathMapper::new(""),
+            &ClaudeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.counts.files_parsed, 1, "{name}");
+        assert_eq!(
+            count(&store.conn, "select count(*) from messages"),
+            1,
+            "{name}"
+        );
+        assert_eq!(
+            count(
+                &store.conn,
+                "select count(*) from message_submission_origins where submission_origin='typed'"
+            ),
+            expected,
+            "{name}"
+        );
+    }
+    std::fs::remove_dir(alias).unwrap();
+}
+
+#[test]
+fn submission_provenance_local_parser_witness_is_not_transferred_by_replay() {
+    use codex_sessions_collector::claude::{collect_file, parser::ClaudeOptions};
+    use codex_sessions_collector::hub_snapshot::{self, Children};
+    use codex_sessions_collector::path_mapping::PathMapper;
+    use codex_sessions_collector::store::{OwnerMode, Store};
+
+    let temp = TempDir::new("claude-local-source");
+    let db = viewer_database(&temp);
+    let store = Store::open(&db, OwnerMode::Viewer).unwrap();
+    let projects = temp.path().join("projects");
+    let project = projects.join("fixture");
+    std::fs::create_dir_all(&project).unwrap();
+    let file = project.join("local.jsonl");
+    let native = json!({"type":"user","sessionId":"local-source","entrypoint":"cli",
+        "message":{"role":"user","content":"Synthetic prompt"}});
+    synthetic_rollout(&file, false, std::slice::from_ref(&native));
+    let ingest = || {
+        collect_file(
+            &store,
+            &file,
+            SourceType::native(),
+            &PathMapper::new(""),
+            &ClaudeOptions::default(),
+        )
+        .unwrap()
+    };
+    let typed = || {
+        count(
+            &store.conn,
+            "select count(*) from message_submission_origins where submission_origin='typed'",
+        )
+    };
+    assert_eq!(ingest().counts.files_parsed, 1);
+    assert_eq!(typed(), 1);
+    let id = count(&store.conn, "select id from messages");
+
+    let snapshot = hub_snapshot::build(
+        &store.conn,
+        "claude:session:local-source",
+        Children::Include,
+    )
+    .unwrap()
+    .unwrap();
+    let mut wire =
+        serde_json::to_value(Envelope::new(Record::SessionSnapshot(Box::new(snapshot)))).unwrap();
+    assert!(
+        wire["record"]["messages"][0]
+            .get("provenance_producer")
+            .is_none()
+    );
+    wire["record"]["messages"][0]["provenance_producer"] = json!("local_parser");
+    store
+        .apply(vec![contract::parse_line(&wire.to_string()).unwrap()])
+        .unwrap();
+    assert_eq!(count(&store.conn, "select id from messages"), id);
+    assert_eq!(
+        count(
+            &store.conn,
+            "select count(*) from messages where provenance_producer is not null"
+        ),
+        0
+    );
+    assert_eq!(typed(), 0);
+
+    // Historical rows have neither launch metadata nor a producer stamp.
+    support::strip_submission_provenance(&mut wire);
+    store
+        .apply(vec![contract::parse_line(&wire.to_string()).unwrap()])
+        .unwrap();
+    assert_eq!(
+        count(
+            &store.conn,
+            "select count(*) from sessions where launch_marker is null"
+        ),
+        1
+    );
+    assert_eq!(typed(), 0);
+    let output = collector()
+        .args(["claude", "scan", "--force", "--no-wsl-projects", "--db"])
+        .arg(&db)
+        .arg("--claude-root")
+        .arg(&projects)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(typed(), 1);
+
+    // A new parse can establish a local witness again.
+    synthetic_rollout(&file, true, &[native]);
+    assert_eq!(ingest().counts.files_parsed, 1);
+    assert_eq!(
+        count(
+            &store.conn,
+            "select count(*) from messages where provenance_producer='local_parser'"
+        ),
+        2
+    );
+    assert_eq!(typed(), 2);
+}
+
+#[test]
+fn submission_provenance_sql_negative_markers_override_a_local_shape() {
+    use codex_sessions_collector::claude::{collect_file, parser::ClaudeOptions};
+    use codex_sessions_collector::path_mapping::PathMapper;
+    use codex_sessions_collector::store::{OwnerMode, Store};
+
+    let temp = TempDir::new("claude-shape-override");
+    let store = Store::open(&viewer_database(&temp), OwnerMode::Viewer).unwrap();
+    let file = temp.path().join("local.jsonl");
+    synthetic_rollout(
+        &file,
+        false,
+        &[
+            json!({"type":"user","sessionId":"local-shape","entrypoint":"cli",
+        "message":{"role":"user","content":"Synthetic prompt"}}),
+        ],
+    );
+    collect_file(
+        &store,
+        &file,
+        SourceType::native(),
+        &PathMapper::new(""),
+        &ClaudeOptions::default(),
+    )
+    .unwrap();
+    let typed = || {
+        count(
+            &store.conn,
+            "select count(*) from message_submission_origins where submission_origin='typed'",
+        )
+    };
+    assert_eq!(typed(), 1);
+    for (field, value) in [
+        ("isMeta", json!(true)),
+        ("isCompactSummary", json!(true)),
+        ("isVisibleInTranscriptOnly", json!(true)),
+        ("isSidechain", json!(true)),
+        ("queueTranscriptOnly", json!(true)),
+        ("textNotTyped", json!(true)),
+        ("handedOff", json!(true)),
+        ("promptSource", json!("sdk")),
+        ("wakeupSource", Value::Null),
+        ("scheduledTaskId", json!("synthetic")),
+        ("isVirtual", json!(true)),
+        ("queueSkipAttachments", json!(true)),
+        ("hasAgentId", json!(true)),
+        ("hasToolAssistant", json!(true)),
+        ("hasToolUseResult", json!(true)),
+        ("hasToolResultBlock", json!(true)),
+        ("hasGeneratedText", json!(true)),
+        ("isSubagentFile", json!(true)),
+        ("originKind", json!("task-notification")),
+        ("turnOrigin", json!("task-notification")),
+    ] {
+        let metadata = Value::Object([(field.to_owned(), value)].into_iter().collect());
+        // Keep the local stamp and shape true to isolate the SQL predicate.
+        store
+            .conn
+            .execute(
+                "update messages set claude_native_metadata=?",
+                [metadata.to_string()],
+            )
+            .unwrap();
+        assert_eq!(typed(), 0, "{field}");
     }
 }

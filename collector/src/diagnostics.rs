@@ -685,10 +685,26 @@ fn replace_config(staged: &Path, target: &Path, backup: Option<&Path>) -> std::i
             reserved: *mut std::ffi::c_void,
         ) -> i32;
     }
-    let target: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-    let staged: Vec<u16> = staged.as_os_str().encode_wide().chain(Some(0)).collect();
-    let backup: Option<Vec<u16>> =
-        backup.map(|path| path.as_os_str().encode_wide().chain(Some(0)).collect());
+    // All three names are siblings. Canonicalizing their existing directory
+    // gives ReplaceFileW extended-length paths even for the as-yet absent
+    // backup, without following a link in the final component.
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()?;
+    let wide = |path: &Path| -> std::io::Result<Vec<u16>> {
+        let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(parent
+            .join(name)
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect())
+    };
+    let target = wide(target)?;
+    let staged = wide(staged)?;
+    let backup = backup.map(wide).transpose()?;
     // SAFETY: owned, nul-terminated UTF-16 buffers outlive this synchronous
     // call. ReplaceFile preserves the original ACL and moves the replaced file,
     // with its ACL, to the backup name; do not ignore ACL merge errors or fall
@@ -731,14 +747,21 @@ fn diagnose(harness: &str, action: &str, o: &Options) -> Result<Value, String> {
         Ok(plan) => (Some(plan.state), None),
         Err(error) => (None, Some(error)),
     };
-    let state = if harness == "codex" && codex_hooks::has_legacy_notify(o) {
+    let legacy = (harness == "codex")
+        .then(|| codex_hooks::legacy_notify(o))
+        .flatten();
+    let registered =
+        state == Some(HookState::Registered) || legacy.as_ref().is_some_and(|(found, _)| *found);
+    let state = if legacy.is_some() {
         Some(HookState::DifferentArguments)
     } else {
         state
     };
-    let registered = state == Some(HookState::Registered);
     let hook_action = match state {
         Some(HookState::Registered) => None,
+        Some(HookState::DifferentArguments) if legacy.is_some() => Some(
+            "review the legacy notify chain and preview setup before migrating to lifecycle hooks",
+        ),
         Some(HookState::DifferentArguments) => Some(
             "a managed hook is registered with different arguments (moved executable, roots or database); rerun setup with the intended options, review its preview, then setup --apply",
         ),
@@ -760,7 +783,8 @@ fn diagnose(harness: &str, action: &str, o: &Options) -> Result<Value, String> {
     } else {
         json!({"state":if hub_url.is_some() { "not_checked" } else { "offline" },"notice":"local collection does not require a hub"})
     };
-    let configuration_ok = roots_ok && registered && config_error.is_none();
+    let configuration_ok =
+        roots_ok && state == Some(HookState::Registered) && config_error.is_none();
     let local_ok = configuration_ok
         && database["ok"] == true
         && queue["ok"] == true
@@ -770,7 +794,7 @@ fn diagnose(harness: &str, action: &str, o: &Options) -> Result<Value, String> {
     // URLs can contain credentials or query secrets. They are input only.
     database.as_object_mut().unwrap().remove("hub_url");
     Ok(
-        json!({"command":action,"harness":harness,"ok":ok,"detected":roots_ok,"roots":roots,"configuration":{"ok":configuration_ok,"config":o.config,"hook_registered":registered,"hook_state":state.map(HookState::name),"error":config_error,"action":hook_action},"hooks_config":if harness == "codex" { Some(codex_hooks::hooks_path(o)) } else { None },"trust_notice":if harness == "codex" { Some(codex_hooks::TRUST_NOTICE) } else { None },"vendor_notice":if harness == "codex" { Some(codex_hooks::VENDOR_NOTICE) } else { None },"local_ok":local_ok,"database":database,"queue":queue,"local_ingestion_proof":local,"hub":hub}),
+        json!({"command":action,"harness":harness,"ok":ok,"detected":roots_ok,"roots":roots,"configuration":{"ok":configuration_ok,"config":o.config,"hook_registered":registered,"hook_detail":legacy.map(|(_, detail)| detail),"hook_state":state.map(HookState::name),"error":config_error,"action":hook_action},"hooks_config":if harness == "codex" { Some(codex_hooks::hooks_path(o)) } else { None },"trust_notice":if harness == "codex" { Some(codex_hooks::TRUST_NOTICE) } else { None },"vendor_notice":if harness == "codex" { Some(codex_hooks::VENDOR_NOTICE) } else { None },"local_ok":local_ok,"database":database,"queue":queue,"local_ingestion_proof":local,"hub":hub}),
     )
 }
 

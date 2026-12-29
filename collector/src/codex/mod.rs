@@ -652,6 +652,31 @@ pub fn collect_file_with(
             // wait ~12 s for a stopped distro to start (T-172). A changed
             // directory or a folder-name fallback is resolved again.
             let kept = stored_wsl_project(store, &parsed)?;
+            let mut hints = refined_project_hints(std::slice::from_ref(&parsed), false);
+            let unresolved = parsed
+                .working_directory
+                .as_deref()
+                .map(crate::dart::trim)
+                .filter(|dir| {
+                    parsed.source_type == SourceType::Wsl && kept.is_none() && !dir.is_empty()
+                });
+            hints.hints.extend(kept);
+            let name = session_id
+                .as_deref()
+                .and_then(|id| options.thread_names.get(crate::dart::trim(id)))
+                .map(|entry| ThreadName {
+                    harness: "codex".to_owned(),
+                    session_id: entry.id.clone(),
+                    thread_name: entry.thread_name.clone(),
+                });
+            // Commit first if a cold WSL start could delay visibility.
+            let (mut metadata, deferred) = match unresolved {
+                Some(dir) => (None, Some((dir, hints, name, status))),
+                None => (
+                    Some(writer::FileMetadata::new(status, Some(hints), name)?),
+                    None,
+                ),
+            };
             let is_delta = parsed_result.scope.is_some();
             let delta = parsed_result
                 .scope
@@ -666,7 +691,7 @@ pub fn collect_file_with(
                     )
                 });
             let stale = if let Some(delta) = delta {
-                writer::apply_session_deltas(&store.conn, vec![delta])?
+                writer::apply_deltas_with_metadata(&store.conn, vec![delta], metadata.as_mut())?
                     == [writer::DeltaOutcome::Stale]
             } else {
                 false
@@ -690,56 +715,33 @@ pub fn collect_file_with(
                     .map(|cp| (root.path.clone(), cp))
                     .into_iter()
                     .collect();
-                applied.sessions = writer::apply_session_batch_with_checkpoints(
+                applied.sessions = writer::apply_local_snapshots(
                     &store.conn,
                     vec![full],
                     records,
                     Some(options.parser.into()),
+                    metadata.as_mut(),
                 )?;
             } else {
                 applied.sessions = 1;
             }
             phases.mark("write session");
-            let mut hints = refined_project_hints(std::slice::from_ref(&parsed), false);
-            match kept {
-                Some(hint) => hints.hints.push(hint),
-                None => {
-                    if let Some(directory) =
-                        parsed.working_directory.as_deref().map(crate::dart::trim)
-                        && parsed.source_type == SourceType::Wsl
-                        && !directory.is_empty()
-                    {
-                        let names = crate::timing::timed("project hints: wsl resolve", || {
-                            resolve_wsl(&[directory.to_owned()])
-                        });
-                        hints
-                            .hints
-                            .extend(names.into_iter().map(|(path, name)| ProjectHint {
-                                working_directory: path,
-                                project_name: name,
-                            }));
-                    }
-                }
+            if let Some((directory, mut hints, name, status)) = deferred {
+                let names = crate::timing::timed("project hints: wsl resolve", || {
+                    resolve_wsl(&[directory.to_owned()])
+                });
+                hints
+                    .hints
+                    .extend(names.into_iter().map(|(path, name)| ProjectHint {
+                        working_directory: path,
+                        project_name: name,
+                    }));
+                metadata = Some(writer::FileMetadata::new(status, Some(hints), name)?);
             }
-            applied.project_updates = writer::apply_project_hints(
-                &store.conn,
-                &hints.harness,
-                &hints.sessions,
-                &hints.hints,
-            )?;
-            if let Some(id) = session_id
-                && let Some(entry) = options.thread_names.get(crate::dart::trim(&id))
-            {
-                applied.thread_names_changed = writer::apply_thread_names(
-                    &store.conn,
-                    &[ThreadName {
-                        harness: "codex".to_owned(),
-                        session_id: entry.id.clone(),
-                        thread_name: entry.thread_name.clone(),
-                    }],
-                )?;
+            if let Some(extra) = metadata {
+                applied.add(&extra.finish(&store.conn)?);
             }
-            status
+            None
         }
         Err(error) => {
             counts.files_failed = 1;
@@ -752,13 +754,14 @@ pub fn collect_file_with(
                 message: Some(error.display_message()),
             };
             errors.push(status.clone());
-            status
+            Some(status)
         }
     };
-    phases.mark("project hints");
-    writer::apply_source_statuses(&store.conn, std::slice::from_ref(&status))?;
+    if let Some(status) = status {
+        writer::apply_source_statuses(&store.conn, &[status])?;
+        applied.statuses = 1;
+    }
     phases.mark("statuses");
-    applied.statuses = 1;
     Ok(CollectReport {
         write_hold: holds.report(),
         counts,

@@ -72,7 +72,9 @@ def main():
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--profile", choices=["debug", "release"], default="debug")
     parser.add_argument("--noise-mib", type=int, choices=range(0, 17), default=0,
-                        help="seeded entropy inside the 56 MiB decoded fixture; 9 exposes the default-Caddy early-response reset")
+                        help="seeded entropy inside the 56 MiB decoded fixture; use 9 for wire pressure")
+    parser.add_argument("--default-caddy-transport", action="store_true",
+                        help="reproduce the old proxy behavior without the upload admission settings")
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[1]
     suffix = ".exe" if os.name == "nt" else ""
@@ -156,6 +158,18 @@ def main():
         hp = int(hub_bound.rpartition(":")[2])
         results["hub_address"] = hub_bound
         caddyfile = root / "Caddyfile"
+        results["default_caddy_transport"] = args.default_caddy_transport
+        # Match the upload route in docs/hub-setup.md. Leave other routes
+        # and the opt-in default-transport comparison unchanged.
+        upload_route = "" if args.default_caddy_transport else f"""
+ reverse_proxy /v1/ingest {hub_bound} {{
+  header_down Connection close
+  transport http {{
+   expect_continue_timeout 32s
+   read_timeout 15m
+   write_timeout 15m
+  }}
+ }}"""
         caddyfile.write_text(f"""{{
  admin off
  auto_https off
@@ -168,6 +182,7 @@ http://127.0.0.1:{pp} {{
  request_body {{
   max_size 80MB
  }}
+{upload_route}
  reverse_proxy {hub_bound} {{
   transport http {{
    read_timeout 15m
@@ -266,6 +281,9 @@ http://127.0.0.1:{pp} {{
         uploads = [item for item in access if item.get("request", {}).get("uri") == "/v1/ingest"]
         results["uploads"] = [{key: item.get(key) for key in ("status", "bytes_read", "duration")} for item in uploads]
         require([item["status"] for item in uploads] == [503] * 4 + [200] * report["batches"], uploads)
+        if not args.default_caddy_transport:
+            require(all(item.get("bytes_read") == 0 for item in uploads[:4]),
+                    "Caddy read an upload before the busy response")
         if args.noise_mib:
             require(max(item.get("bytes_read", 0) for item in uploads) > args.noise_mib * 1024 * 1024,
                     "Caddy did not proxy the high-entropy wire body")

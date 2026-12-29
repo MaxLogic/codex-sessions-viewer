@@ -325,6 +325,7 @@ class CollectorBackgroundCollection implements BackgroundCollection {
         }
       }
       final state = configuration is Map ? configuration['hook_state'] : null;
+      final detail = configuration is Map ? configuration['hook_detail'] : null;
       final error = configuration is Map ? configuration['error'] : null;
       final config = configuration is Map ? configuration['config'] : null;
       final path = config is String ? config : null;
@@ -336,6 +337,7 @@ class CollectorBackgroundCollection implements BackgroundCollection {
         'different_arguments' => HookStatus(
           HookInstallState.outdated,
           configPath: path,
+          detail: detail is String ? detail : null,
         ),
         'absent' => HookStatus(HookInstallState.notInstalled, configPath: path),
         _ => HookStatus(

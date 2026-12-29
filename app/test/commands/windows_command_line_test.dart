@@ -1,7 +1,8 @@
 import 'package:codex_sessions_viewer/src/commands/resume_command_generator.dart';
 import 'package:codex_sessions_viewer/src/commands/windows_command_line.dart';
-import 'package:codex_sessions_viewer/src/config/app_settings.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import '../support/fixture_settings.dart';
 
 void main() {
   test('splits quoted program paths and arguments', () {
@@ -34,7 +35,9 @@ void main() {
   });
 
   test('parsing a generated terminal command yields its launch spec', () {
-    final generator = ResumeCommandGenerator(settings: AppSettings.defaults());
+    final generator = ResumeCommandGenerator(
+      settings: fixtureDefaultSettings(),
+    );
     for (final session in const [
       ResumeCommandSession(
         sessionId: 'abc123',

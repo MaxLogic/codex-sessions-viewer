@@ -1490,6 +1490,140 @@ fn session_count(hub: &Hub, machine: &str) -> usize {
 }
 
 #[test]
+fn authoritative_reparses_reach_the_hub_even_when_the_file_is_unchanged() {
+    let temp = TempDir::new("reparse_sync");
+    let hub = start(&temp);
+    let db = paired_database(&temp, &hub.url);
+    let store = Store::open(&db, OwnerMode::Standalone).unwrap();
+    let mut snapshot = sample_snapshot("reparse");
+    snapshot.tool_calls.clear();
+    for index in 1..3 {
+        let mut message = snapshot.messages[0].clone();
+        message.index = index;
+        snapshot.messages.push(message);
+    }
+    let mut observed = Vec::new();
+    for (version, count) in [(4, 3), (5, 1), (5, 0)] {
+        snapshot.session.parser_version = version;
+        snapshot.messages.truncate(count);
+        codex_sessions_collector::store::writer::apply_session_batch_with_checkpoints(
+            &store.conn,
+            vec![snapshot.clone()],
+            Default::default(),
+            Some(codex_sessions_collector::codex::parser::ParserOptions::default().into()),
+        )
+        .unwrap();
+        hub_client::sync(&db, OwnerMode::Standalone, &hub.url, MACHINE_A_TOKEN).unwrap();
+        observed.push((
+            hub_rows(&temp, "select count(*) from sessions"),
+            hub_rows(&temp, "select parser_version from sessions"),
+            hub_rows(&temp, "select count(*) from messages"),
+        ));
+    }
+    assert_eq!(observed, [(1, 4, 3), (1, 5, 1), (1, 5, 0)]);
+}
+
+#[test]
+fn incomplete_upgrade_replay_does_not_override_the_declared_message_count() {
+    let temp = TempDir::new("parsed_count");
+    let store = Store::open(&temp.path().join("local.sqlite"), OwnerMode::Standalone).unwrap();
+    let mut wire = record("counted");
+    for (version, declared, expected) in [(4, None, 1), (5, Some(1), 1), (5, None, 0)] {
+        wire["record"]["session"]["parser_version"] = json!(version);
+        wire["record"]["session"]["parsed_message_count"] = json!(declared);
+        if version > 4 {
+            wire["record"]["messages"] = json!([]);
+        }
+        let parsed = codex_sessions_collector::contract::parse_line(&wire.to_string()).unwrap();
+        store.apply(vec![parsed]).unwrap();
+        let actual: i64 = store
+            .conn
+            .query_row("select count(*) from messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn same_revision_replays_preserve_local_and_hub_messages() {
+    let temp = TempDir::new("revision_replay");
+    let hub = start(&temp);
+    let store = Store::open(&temp.path().join("local.sqlite"), OwnerMode::Standalone).unwrap();
+    let mut full = sample_snapshot("replay");
+    for index in 1..3 {
+        let mut message = full.messages[0].clone();
+        message.index = index;
+        message.content_plain = format!("retained {index}");
+        full.messages.push(message);
+    }
+    let mut states = Vec::new();
+    for (sequence, count, anonymous) in [
+        (1, 3, false),
+        (2, 1, false),
+        (3, 0, false),
+        (4, 3, true),
+        (5, 1, false),
+    ] {
+        let mut snapshot = full.clone();
+        snapshot.messages.truncate(count);
+        if anonymous {
+            snapshot.session.session_id = None;
+            snapshot.source.path = snapshot.source.path.to_uppercase();
+        }
+        if sequence == 5 {
+            snapshot.source.size += 1;
+        }
+        let envelope = Envelope::new(Record::SessionSnapshot(Box::new(snapshot)));
+        let wire = serde_json::to_value(&envelope).unwrap();
+        store.apply(vec![envelope]).unwrap();
+        upload(
+            &hub,
+            MACHINE_A_TOKEN,
+            sequence,
+            &format!("replay-{sequence}"),
+            vec![wire],
+        )
+        .unwrap();
+        let state = |sql| {
+            let local = store
+                .conn
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap();
+            (local, hub_rows(&temp, sql))
+        };
+        states.push((
+            state("select count(*) from sessions"),
+            state("select count(*) from messages"),
+        ));
+    }
+    let retained = ((1, 1), (3, 3));
+    assert_eq!(
+        states,
+        [retained, retained, retained, retained, ((1, 1), (1, 1))]
+    );
+
+    // Only the local parser can authoritatively reparse an unchanged file.
+    full.source.size += 1;
+    full.messages.clear();
+    full.tool_calls.clear();
+    codex_sessions_collector::store::writer::apply_session_batch_with_checkpoints(
+        &store.conn,
+        vec![full],
+        Default::default(),
+        Some(codex_sessions_collector::codex::parser::ParserOptions::default().into()),
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .conn
+            .query_row("select count(*) from messages", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn hub_authenticates_and_keeps_machine_histories_separate() {
     let temp = TempDir::new("hub_auth");
     let hub = start(&temp);
@@ -4746,7 +4880,17 @@ fn previous_schema_fixture(store: Store, version: i64) -> Store {
     let mut conn = rusqlite::Connection::open(&path).unwrap();
     schema::configure(&mut conn, schema::BUSY_TIMEOUT_MS).unwrap();
     assert_eq!(schema::last_applied_version(&conn).unwrap(), version);
-    assert_eq!(conn.query_row("select count(*) from sqlite_schema where name in ('session_parse_checkpoints','idx_session_parse_checkpoints_session','idx_tool_calls_session_tool_index')", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    let checkpoints_version = schema::MIGRATIONS
+        .iter()
+        .find(|migration| {
+            migration
+                .filename
+                .ends_with("_session_parse_checkpoints.sql")
+        })
+        .unwrap()
+        .version;
+    let expected_checkpoints_objects = if version >= checkpoints_version { 3 } else { 0 };
+    assert_eq!(conn.query_row("select count(*) from sqlite_schema where name in ('session_parse_checkpoints','idx_session_parse_checkpoints_session','idx_tool_calls_session_tool_index')", [], |row| row.get::<_, i64>(0)).unwrap(), expected_checkpoints_objects);
     Store {
         conn,
         path: path.display().to_string(),
@@ -5364,5 +5508,77 @@ fn legacy_packed_discovery_rechecks_competing_reference_replacement() {
     assert_eq!(
         actual, replacement,
         "normal reference installed after discovery must not be rewritten"
+    );
+}
+
+#[test]
+fn submission_provenance_codex_wire_labels_cannot_type_a_row_at_hub() {
+    let temp = TempDir::new("codex-wire-origin");
+    let hub = start(&temp);
+    let mut old = record("old-codex-wire");
+    old["record"]["messages"][0]["submission_origin"] = json!("typed");
+    let mut current = record("new-codex-wire");
+    current["record"]["session"]["launch_marker"] = json!("cli");
+    let row = &mut current["record"]["messages"][0];
+    row["turn_trigger"] = json!("user");
+    row["submission_evidence"] = json!("user.text");
+    row["submission_origin"] = json!("typed");
+    row["claude_prompt_shape"] = json!(true);
+    row["claude_native_metadata"] = json!({});
+    upload(&hub, MACHINE_A_TOKEN, 1, "codex-wire", vec![old, current]).unwrap();
+    assert_eq!(
+        hub_rows(
+            &temp,
+            "select count(*) from message_submission_origins where submission_origin='unknown'"
+        ),
+        2
+    );
+    assert_eq!(
+        hub_rows(
+            &temp,
+            "select count(*) from message_submission_origins where submission_origin='typed'"
+        ),
+        0
+    );
+    assert_eq!(
+        hub_rows(
+            &temp,
+            "select count(*) from messages where turn_trigger='user' and submission_evidence='user.text'"
+        ),
+        1
+    );
+}
+
+#[test]
+fn submission_provenance_all_wire_cases_are_ineligible_at_hub() {
+    let temp = TempDir::new("wire-authority");
+    let hub = start(&temp);
+    let cases = support::submission_wire_cases();
+    let total = cases.len() as i64;
+    for (index, batch) in cases.chunks(64).enumerate() {
+        let sequence = index as i64 + 1;
+        upload(
+            &hub,
+            MACHINE_A_TOKEN,
+            sequence,
+            &format!("wire-authority-{sequence}"),
+            batch.to_vec(),
+        )
+        .unwrap();
+    }
+    assert_eq!(hub_rows(&temp, "select count(*) from messages"), total);
+    assert_eq!(
+        hub_rows(
+            &temp,
+            "select count(*) from messages where provenance_producer is not null"
+        ),
+        0
+    );
+    assert_eq!(
+        hub_rows(
+            &temp,
+            "select count(*) from message_submission_origins where submission_origin='typed'"
+        ),
+        0
     );
 }

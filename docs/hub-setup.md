@@ -83,6 +83,33 @@ certificates, not the Windows certificate store. It therefore refuses a hub
 whose certificate comes from a private or corporate CA, even when Windows
 trusts that CA. Use a publicly trusted certificate for the proxy.
 
+### Caddy upload admission
+
+For Caddy 2.11.7, put this upload route inside the existing HTTPS site,
+before the general hub proxy. Keep the existing authentication and body
+limits. Adjust the loopback port and the route if the site uses a prefix.
+
+```caddyfile
+reverse_proxy /v1/ingest 127.0.0.1:8765 {
+    header_down Connection close
+    transport http {
+        expect_continue_timeout 32s
+        read_timeout 15m
+        write_timeout 15m
+    }
+}
+reverse_proxy 127.0.0.1:8765
+```
+
+The hub waits up to 30 seconds for a free ingest slot. Caddy waits 32
+seconds for the hub to accept the upload or return HTTP 503. This leaves
+time for the response before the collector's 35-second wait for HTTP 100
+expires. Closing the downstream HTTP/1.1 connection after each
+upload prevents a refused request with an unsent body from stalling the
+next attempt. This costs a new connection per upload. Other routes keep
+their normal connection reuse. Validate the site configuration before
+reloading Caddy. Updating the viewer alone leaves the proxy unchanged.
+
 ### Upload limits and timeouts
 
 The server accepts up to 128 records and 64 MiB of wire bytes per upload. It
@@ -347,15 +374,18 @@ the sync finishes within its bound, and that the transport-failure counters do
 not change. Once the gate is released, the same stored batch must be delivered
 successfully.
 
-To also test large, poorly compressible bodies, add `--noise-mib 9`. This
-places seeded high-entropy bytes inside the same record. Known limitation: on
-Windows with Caddy 2.11.7's default HTTP transport, Caddy sends an early 100
-and later records the hub's 503, but closes the connection while the collector
-is still uploading. The collector sees a connection reset and counts a
-transport failure. In that case the script fails its response and counter
-checks on purpose and keeps the observation. Until the proxy or transport
-behavior is fixed, busy-response handling is not confirmed for large, poorly
-compressible bodies sent through Caddy. A 103 response with headers that
+Use `--profile release --noise-mib 9` to test a poorly compressible upload.
+The test checks that Caddy reads zero body bytes for each busy response,
+then forwards the large body when the slot is available. The fixture uses
+loopback HTTP and a four-second admission limit. It does not configure
+or test a deployed HTTPS site.
+
+Add `--default-caddy-transport` to compare with the original proxy behavior.
+On Windows, Caddy 2.11.7 can send an early 100 and later record the hub's
+503 while closing the connection during upload. In that case the collector
+sees a reset, keeps the record queued and counts a transport failure.
+The comparison fails its response and counter checks and retains the result.
+A 103 response with headers that
 arrives before the 100 is also subject to ureq-proto 0.6.4's Await100
 limitation. The collector's response filter tests confirm that the bytes pass
 through unchanged, not that ureq itself supports that sequence.

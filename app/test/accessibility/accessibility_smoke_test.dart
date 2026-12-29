@@ -2,6 +2,7 @@ import 'dart:ui' show Tristate;
 
 import 'package:codex_sessions_viewer/src/commands/resume_command_generator.dart';
 import 'package:codex_sessions_viewer/src/config/app_settings.dart';
+import 'package:codex_sessions_viewer/src/platform/app_locations.dart';
 import 'package:codex_sessions_viewer/src/search/message_search.dart';
 import 'package:codex_sessions_viewer/src/ui/app_shell.dart';
 import 'package:codex_sessions_viewer/src/ui/models/conversation_message_view_model.dart';
@@ -19,6 +20,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import '../helpers/test_sessions_screen.dart';
 import '../helpers/semantics_audit.dart';
+import '../support/fixture_settings.dart';
 
 void main() {
   testWidgets('second filter row exposes actionable dropdowns', (tester) async {
@@ -75,6 +77,9 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           home: TestSessionsScreen(
+            settings: AppSettings.defaults().copyWith(
+              terminal: AppSettings.terminalDefaults(AppHostPlatform.linux),
+            ),
             initialRows: [
               SessionRowViewModel(
                 id: 'session-1',
@@ -84,8 +89,9 @@ void main() {
                 title: 'Parser review',
                 summary: 'Reviewed JSONL formats',
                 project: 'Codex Viewer',
-                path: r'F:\projects\MaxLogic\codex-sessions-viewer',
-                platform: SessionRowPlatform.windows,
+                path: '/home/dev/.codex/sessions/review.jsonl',
+                workingDirectory: '/home/dev/project',
+                platform: SessionRowPlatform.linux,
                 messageCount: 12345,
                 totalTokens: 72151861,
                 model: 'gpt-5',
@@ -307,6 +313,7 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: TestSessionsScreen(
+          settings: fixtureDefaultSettings(),
           initialRows: [
             SessionRowViewModel(
               id: 'session-1',

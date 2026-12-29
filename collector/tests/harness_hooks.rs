@@ -15,6 +15,104 @@ use support::{TempDir, collector, viewer_database};
 
 const CLAUDE_SESSION: &str = "11111111-2222-4333-8444-555555555555";
 
+#[test]
+fn nested_notify_reports_registration_and_broken_links_without_migration() {
+    let env = Env::new("nested-notify");
+    let config = env.codex_home.join("config.toml");
+    let wrapper = env.temp.path().join("codex-computer-use.exe");
+    std::fs::write(&wrapper, b"never execute this").unwrap();
+    let collector_path = env!("CARGO_BIN_EXE_codex-sessions-collector");
+    let managed = json!([
+        collector_path,
+        "codex",
+        "notify",
+        "--db",
+        "private-argument"
+    ]);
+    let wrap = |inner: &Value| {
+        json!([
+            wrapper,
+            "turn-ended",
+            "--previous-notify",
+            inner.to_string()
+        ])
+    };
+    let missing = json!([env.temp.path().join("gone.exe"), "private-argument"]);
+    let broken = json!([
+        collector_path,
+        "codex",
+        "notify",
+        "--previous-notify",
+        missing.to_string()
+    ]);
+    let mut cases = vec![
+        (managed.clone(), 0, false, true),
+        (wrap(&managed), 1, false, true),
+        (wrap(&wrap(&managed)), 2, false, true),
+        (wrap(&broken), 1, true, true),
+        (wrap(&missing), 1, true, false),
+        (
+            json!(["relative", "--previous-notify", "{"]),
+            0,
+            false,
+            false,
+        ),
+        (
+            json!([
+                "//server/share/remote",
+                "--previous-notify",
+                managed.to_string(),
+                "--previous-notify",
+                managed.to_string()
+            ]),
+            0,
+            false,
+            false,
+        ),
+    ];
+    if cfg!(windows) {
+        cases.push((
+            json!([
+                wrapper.with_extension(""),
+                "turn-ended",
+                "--previous-notify",
+                managed.to_string()
+            ]),
+            0,
+            false,
+            true,
+        ));
+    }
+    for (argv, depth, broken, registered) in cases {
+        let before = format!("# leave intact\nnotify = {argv}\n");
+        std::fs::write(&config, &before).unwrap();
+        let out = collector()
+            .profile(env.temp.path())
+            .args(["codex", "status", "--json", "--root"])
+            .arg(&env.codex_home)
+            .arg("--config")
+            .arg(&config)
+            .arg("--db")
+            .arg(&env.db)
+            .env("CODEX_SESSIONS_COLLECTOR_QUEUE", &env.queue)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let cfg = &report["configuration"];
+        assert_eq!(cfg["hook_registered"], registered, "{cfg}");
+        assert_eq!(cfg["hook_state"], "different_arguments");
+        assert_eq!(cfg["ok"], false);
+        let detail = cfg["hook_detail"].as_str().unwrap();
+        assert_eq!(detail.matches("codex-computer-use.exe").count(), depth);
+        assert_eq!(detail.contains("gone.exe (missing)"), broken, "{detail}");
+        assert_eq!(detail.contains("(missing)"), broken, "{detail}");
+        assert!(!report.to_string().contains("private-argument"));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+        assert!(!config.with_file_name("hooks.json").exists());
+    }
+}
+
 fn open(path: &Path) -> Connection {
     codex_sessions_collector::store::connection::ensure().unwrap();
     let conn = Connection::open(path).unwrap();

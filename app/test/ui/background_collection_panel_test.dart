@@ -29,6 +29,7 @@ class _FakeCollection implements BackgroundCollection {
     this.schedule = const ScheduledScanState(installed: false),
     this.supported = true,
     this.claudeDetail,
+    this.codexDetail,
     this.scan,
     this.update,
   }) : hooks = {
@@ -40,6 +41,7 @@ class _FakeCollection implements BackgroundCollection {
   ScheduledScanState schedule;
   final bool supported;
   final String? claudeDetail;
+  final String? codexDetail;
   final String? scan;
   final AutostartUpdate? update;
   final calls = <String>[];
@@ -60,6 +62,7 @@ class _FakeCollection implements BackgroundCollection {
       hooks: {
         CollectionHarness.codex: HookStatus(
           hooks[CollectionHarness.codex]!,
+          detail: codexDetail,
           configPath: p.join(_home, '.codex', 'config.toml'),
         ),
         CollectionHarness.claude: HookStatus(
@@ -568,6 +571,19 @@ void main() {
     expect(expected, matches(RegExp(r'^\d{4}-\d\d-\d\d \d\d:\d\d$')));
     expect(BackgroundCollectionPanel.formatStored(null), 'Never');
     expect(BackgroundCollectionPanel.formatStored('not a date'), 'Never');
+  });
+
+  testWidgets('legacy notify explains the wrapper and missing link', (
+    tester,
+  ) async {
+    const detail =
+        'Collector registered through legacy notify. Wrapper → gone.exe (missing).';
+    await _show(
+      tester,
+      _FakeCollection(codex: HookInstallState.outdated, codexDetail: detail),
+    );
+    expect(_text(tester, 'background-codex-state'), contains(detail));
+    expect(find.text('Update Codex lifecycle hooks'), findsOneWidget);
   });
 
   testWidgets('a broken configuration shows its path with copy and open', (

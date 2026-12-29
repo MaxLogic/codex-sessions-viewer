@@ -396,6 +396,10 @@ pub fn sample_snapshot(session_id: &str) -> SessionSnapshot {
             index: 0,
             author_type: "user".to_owned(),
             raw_type: Some("user_message".to_owned()),
+            turn_trigger: None,
+            submission_evidence: None,
+            claude_prompt_shape: None,
+            claude_native_metadata: None,
             created_at_utc: Some("2026-09-10T10:00:01Z".to_owned()),
             first_line: "hello".to_owned(),
             content_plain: "hello".to_owned(),
@@ -548,4 +552,69 @@ impl EventStream {
             }
         }
     }
+}
+
+pub fn strip_submission_provenance(wire: &mut Value) {
+    let record = &mut wire["record"];
+    let session = record["session"].as_object_mut().unwrap();
+    for field in ["launch_marker", "launch_originator"] {
+        session.remove(field);
+    }
+    for message in record["messages"].as_array_mut().unwrap() {
+        let message = message.as_object_mut().unwrap();
+        for field in [
+            "turn_trigger",
+            "submission_evidence",
+            "claude_prompt_shape",
+            "claude_native_metadata",
+        ] {
+            message.remove(field);
+        }
+    }
+}
+
+/// Exhaust the combinations of the wire fields relevant to terminal authority.
+pub fn submission_wire_cases() -> Vec<Value> {
+    use codex_sessions_collector::contract::{Envelope, Record};
+
+    let mut cases = Vec::new();
+    for harness in ["claude", "codex"] {
+        for version in [1, 2] {
+            for mask in 0_u8..64 {
+                let mut snapshot = sample_snapshot(&format!("wire-origin-{}", cases.len()));
+                snapshot.harness = harness.to_owned();
+                let mut wire = serde_json::to_value(Envelope::new(Record::SessionSnapshot(
+                    Box::new(snapshot),
+                )))
+                .unwrap();
+                wire["version"] = json!(version);
+                wire["record"]["session"]["launch_marker"] =
+                    json!(if mask & 1 == 0 { "cli" } else { "exec" });
+                let row = &mut wire["record"]["messages"][0];
+                row["submission_evidence"] = json!(if mask & 2 == 0 {
+                    "cli"
+                } else {
+                    "user.heartbeat"
+                });
+                row["claude_prompt_shape"] = json!(mask & 4 == 0);
+                row["claude_native_metadata"] = if mask & 8 == 0 {
+                    json!({"promptSource":"typed"})
+                } else {
+                    row["content_plain"] =
+                        json!("<local-command-stdout>Generated output</local-command-stdout>");
+                    json!({"isMeta":true,"isCompactSummary":true})
+                };
+                if mask & 16 != 0 {
+                    wire["record"]["messages"][0]["provenance_producer"] = json!("local_parser");
+                    wire["record"]["session"]["provenance_producer"] = json!("local_parser");
+                    wire["record"]["provenance_producer"] = json!("local_parser");
+                }
+                if mask & 32 != 0 {
+                    wire["record"]["messages"][0]["submission_origin"] = json!("typed");
+                }
+                cases.push(wire);
+            }
+        }
+    }
+    cases
 }

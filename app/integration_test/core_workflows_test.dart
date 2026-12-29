@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:codex_sessions_viewer/src/app/runtime_session_controller.dart';
+import 'package:codex_sessions_viewer/src/commands/posix_command_line.dart';
 import 'package:codex_sessions_viewer/src/commands/resume_command_generator.dart';
 import 'package:codex_sessions_viewer/src/config/app_settings.dart';
 import 'package:codex_sessions_viewer/src/database/database_maintenance.dart';
@@ -58,10 +60,17 @@ void _main() {
     final wslRoot = Directory(p.join(temp.path, 'wsl'));
     await windowsRoot.create();
     await wslRoot.create();
-    final windowsFixture = await _copyFixture(
+    final nativeFixture = await _copyFixture(
       'sample_windows_session.json',
       windowsRoot,
     );
+    if (!Platform.isWindows) {
+      final session =
+          jsonDecode(await nativeFixture.readAsString())
+              as Map<String, dynamic>;
+      session['working_directory'] = temp.path;
+      await nativeFixture.writeAsString(jsonEncode(session));
+    }
     await _copyFixture('sample_wsl_session.json', wslRoot);
     final settings = defaults.copyWith(
       paths: PathSettings(
@@ -127,26 +136,40 @@ void _main() {
     expect(lastRun('files_skipped'), scanned.length);
     expect(lastRun('files_parsed'), 0);
 
-    final windowsRow = firstScan.rows.firstWhere(
+    final nativeRow = firstScan.rows.firstWhere(
       (row) => row.platform == native,
     );
     final reloaded = await controller.reloadSessionDetailFromSource(
-      windowsRow.id,
+      nativeRow.id,
     );
-    expect(reloaded?.id, windowsRow.id);
-    expect(windowsFixture.existsSync(), isTrue);
+    expect(reloaded?.id, nativeRow.id);
+    expect(nativeFixture.existsSync(), isTrue);
 
-    final commandSet = ResumeCommandGenerator(settings: settings).build(
-      ResumeCommandSession(
-        sessionId: windowsRow.sessionId,
-        sourceType: ResumeSessionSourceType.windows,
-        workingDirectory: windowsRow.workingDirectory.isEmpty
-            ? temp.path
-            : windowsRow.workingDirectory,
-      ),
+    final commandSet = ResumeCommandGenerator(
+      settings: settings,
+    ).build(nativeRow.resumeSession);
+    const resume = 'codex resume win-session-001';
+    expect(
+      commandSet.plainResumeCommand,
+      Platform.isWindows
+          ? resume
+          : 'cd ${quotePosixArgument(temp.path)} && $resume',
     );
-    expect(commandSet.plainResumeCommand, startsWith('codex resume '));
-    expect(commandSet.terminalLaunchCommand, isNotNull);
+    if (Platform.isMacOS) {
+      expect(commandSet.terminalLaunchSpec, isNull);
+    } else {
+      expect(commandSet.terminalLaunchCommand, isNotNull);
+      if (Platform.isLinux) {
+        expect(
+          commandSet.terminalLaunchSpec!.executable,
+          'x-terminal-emulator',
+        );
+        expect(
+          commandSet.terminalLaunchSpec!.arguments.last,
+          commandSet.plainResumeCommand,
+        );
+      }
+    }
 
     final summary = UsageSummaryRepository(db).summarize(
       UsageSummaryRequest(

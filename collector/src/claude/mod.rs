@@ -14,7 +14,7 @@ use crate::codex::scanner::{ScanCounts, parse_error_status};
 use crate::codex::{CollectReport, gated};
 use crate::contract::{ProjectHint, SessionSnapshot, Source, SourceStatus};
 use crate::path_mapping::{
-    PathMapper, canonical_scan_path, is_path_under_root, normalize_path_key,
+    PathMapper, canonical_scan_path, is_path_under_root, normalize_path_key, physical_path_tag_eq,
 };
 use crate::store::projects::resolve_windows_project;
 use crate::store::writer::CachedSource;
@@ -23,7 +23,7 @@ use crate::store::{ApplySummary, Store, StoreResult, writer};
 use crate::resume::{Resume, SessionDelta};
 use crate::store::checkpoints;
 use parser::{
-    CLAUDE_PARSER_VERSION, ClaudeOptions, ClaudeTranscript, HARNESS, parse_transcript_with,
+    CLAUDE_PARSER_VERSION, ClaudeOptions, ClaudeTranscript, HARNESS, parse_transcript_from,
 };
 
 pub const FLUSH_SESSIONS: usize = 32;
@@ -46,7 +46,7 @@ pub fn default_root() -> Option<ClaudeRoot> {
     })
 }
 
-fn jsonl_files(folder: &Path) -> Vec<PathBuf> {
+fn jsonl_files(folder: &Path, source_type: SourceType) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -54,7 +54,11 @@ fn jsonl_files(folder: &Path) -> Vec<PathBuf> {
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| physical_path_tag_eq(source_type, ext, "jsonl"))
+        })
         .collect();
     files.sort();
     files
@@ -62,7 +66,7 @@ fn jsonl_files(folder: &Path) -> Vec<PathBuf> {
 
 /// Main transcripts `<root>/<project>/<session>.jsonl` and subagent
 /// transcripts `<root>/<project>/<session>/subagents/*.jsonl`.
-pub fn discover(root: &Path) -> Vec<PathBuf> {
+fn discover(root: &Path, source_type: SourceType) -> Vec<PathBuf> {
     let Ok(projects) = std::fs::read_dir(root) else {
         return Vec::new();
     };
@@ -74,7 +78,7 @@ pub fn discover(root: &Path) -> Vec<PathBuf> {
         .collect();
     project_folders.sort();
     for project in project_folders {
-        files.extend(jsonl_files(&project));
+        files.extend(jsonl_files(&project, source_type));
         if let Ok(children) = std::fs::read_dir(&project) {
             let mut sessions: Vec<PathBuf> = children
                 .filter_map(Result::ok)
@@ -84,7 +88,7 @@ pub fn discover(root: &Path) -> Vec<PathBuf> {
                 .collect();
             sessions.sort();
             for subagents in sessions {
-                files.extend(jsonl_files(&subagents));
+                files.extend(jsonl_files(&subagents, source_type));
             }
         }
     }
@@ -92,9 +96,11 @@ pub fn discover(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Subagent transcripts that belong to the main transcript `path`.
-pub fn subagent_files(path: &Path) -> Vec<PathBuf> {
+fn subagent_files(path: &Path, source_type: SourceType) -> Vec<PathBuf> {
     match (path.parent(), path.file_stem()) {
-        (Some(folder), Some(stem)) => jsonl_files(&folder.join(stem).join("subagents")),
+        (Some(folder), Some(stem)) => {
+            jsonl_files(&folder.join(stem).join("subagents"), source_type)
+        }
         _ => Vec::new(),
     }
 }
@@ -270,6 +276,7 @@ pub fn collect_coordinated(
     let mut counts = ScanCounts::default();
     let mut statuses = Vec::new();
     let mut errors = Vec::new();
+    let mut repeated = Vec::new();
     let mut found: HashSet<String> = HashSet::new();
     let mut work: Vec<(String, SourceType, Resume)> = Vec::new();
     let mut scanned_roots = Vec::new();
@@ -292,7 +299,7 @@ pub fn collect_coordinated(
         }
         counts.directories_scanned += 1;
         scanned_roots.push(root.path.clone());
-        for file in discover(Path::new(&root.path)) {
+        for file in discover(Path::new(&root.path), root.source_type) {
             let path = file.to_string_lossy().into_owned();
             counts.files_found += 1;
             found.insert(canonical_scan_path(&path));
@@ -352,7 +359,7 @@ pub fn collect_coordinated(
                         _ => None,
                     };
                     let mut phases = crate::timing::Phases::start();
-                    let result = parse_transcript_with(&path, &parser_options, resume);
+                    let result = parse_transcript_from(&path, source_type, &parser_options, resume);
                     if let Ok(parsed) = &result {
                         phases.mark(&format!("parse {:?}", parsed.outcome));
                     }
@@ -369,7 +376,7 @@ pub fn collect_coordinated(
                          flushes: &mut u64|
          -> StoreResult<()> {
             match gated(&mut gate, || {
-                apply_parsed_batch(store, &options.mapper, &parser_options, pending)
+                apply_parsed_batch(store, &options.mapper, &parser_options, pending, None)
             })? {
                 Some(count) => {
                     applied.sessions += count;
@@ -408,7 +415,15 @@ pub fn collect_coordinated(
                         source_type,
                         Some(error.display_message()),
                     );
-                    errors.push(entry.clone());
+                    if !options.force
+                        && entry.status == "parse_error"
+                        && status_index.is_unchanged(&entry)
+                    {
+                        counts.repeated_failures += 1;
+                        repeated.push(entry.clone());
+                    } else {
+                        errors.push(entry.clone());
+                    }
                     statuses.push(entry);
                 }
             }
@@ -427,6 +442,7 @@ pub fn collect_coordinated(
     }
     counts.persistence_flushes = flushes;
 
+    errors.extend(repeated);
     // Previously collected transcripts that disappeared from a scanned root.
     // A cancelled scan did not look at every file, so it reports none.
     let mut missing_seen = HashSet::new();
@@ -529,7 +545,7 @@ pub fn collect_file(
     let _lease = crate::store::write_lease::WriteLease::acquire(&store.conn)?;
     let holds = crate::store::write_budget::WriteHoldScope::start();
     let mut files = vec![path.to_path_buf()];
-    files.extend(subagent_files(path));
+    files.extend(subagent_files(path, source_type));
     let mut counts = ScanCounts::default();
     let mut statuses = Vec::new();
     let mut errors = Vec::new();
@@ -548,7 +564,7 @@ pub fn collect_file(
             Resume::From(cp) => Some(crate::resume::ResumeReceipt::from(cp)),
             _ => None,
         };
-        match parse_transcript_with(&file, options, resume) {
+        match parse_transcript_from(&file, source_type, options, resume) {
             Ok(parsed) => {
                 phases.mark(&format!("parse {:?}", parsed.outcome));
                 let transcript = &parsed.success;
@@ -574,15 +590,28 @@ pub fn collect_file(
             }
         }
     }
-    let mut applied = ApplySummary {
-        sessions: apply_parsed_batch(store, mapper, options, parsed_files)?,
-        ..ApplySummary::default()
+    let mut metadata = if parsed_files.len() == 1 && statuses.len() == 1 {
+        Some(writer::FileMetadata::new(
+            statuses.pop().unwrap(),
+            None,
+            None,
+        )?)
+    } else {
+        None
     };
+    let sessions = apply_parsed_batch(store, mapper, options, parsed_files, metadata.as_mut())?;
     phases.mark("write session");
-    phases.mark("project hints");
-    writer::apply_source_statuses(&store.conn, &statuses)?;
+    let mut applied = if let Some(extra) = metadata {
+        extra.finish(&store.conn)?
+    } else {
+        writer::apply_source_statuses(&store.conn, &statuses)?;
+        ApplySummary {
+            statuses: statuses.len(),
+            ..Default::default()
+        }
+    };
     phases.mark("statuses");
-    applied.statuses = statuses.len();
+    applied.sessions = sessions;
     Ok(CollectReport {
         write_hold: holds.report(),
         counts,
@@ -598,6 +627,7 @@ fn apply_parsed_batch(
     mapper: &PathMapper,
     options: &ClaudeOptions,
     items: Vec<PreparedTranscript>,
+    mut metadata: Option<&mut writer::FileMetadata>,
 ) -> StoreResult<usize> {
     let mut snapshots = Vec::new();
     let mut records = std::collections::HashMap::new();
@@ -622,7 +652,8 @@ fn apply_parsed_batch(
         .iter()
         .map(|delta| delta.snapshot.source.clone())
         .collect();
-    let outcomes = writer::apply_session_deltas(&store.conn, deltas)?;
+    let outcomes =
+        writer::apply_deltas_with_metadata(&store.conn, deltas, metadata.as_deref_mut())?;
     let mut count = 0;
     for (source, outcome) in sources.into_iter().zip(outcomes) {
         if outcome == writer::DeltaOutcome::Applied {
@@ -631,8 +662,9 @@ fn apply_parsed_batch(
         }
         let path = source.path;
         let source_type = SourceType::from_wire(&source.environment).unwrap_or(SourceType::Windows);
-        let parsed = parse_transcript_with(
+        let parsed = parse_transcript_from(
             &path,
+            source_type,
             options,
             Resume::Fresh(crate::resume::ResumePolicy::current()),
         )
@@ -643,11 +675,12 @@ fn apply_parsed_batch(
         snapshots.push(snapshot(&path, source_type, mapper, parsed.success));
     }
     if !snapshots.is_empty() {
-        count += writer::apply_session_batch_with_checkpoints(
+        count += writer::apply_local_snapshots(
             &store.conn,
             snapshots,
             records,
             Some((*options).into()),
+            metadata,
         )?;
     }
     Ok(count)

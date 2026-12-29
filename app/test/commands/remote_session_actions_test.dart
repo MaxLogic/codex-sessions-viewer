@@ -1,8 +1,12 @@
+import 'package:codex_sessions_viewer/src/platform/app_environment.dart';
 import 'dart:io';
 
 import 'package:codex_sessions_viewer/src/commands/remote_session_actions.dart';
+import 'package:codex_sessions_viewer/src/config/app_settings.dart';
+import 'package:codex_sessions_viewer/src/platform/app_locations.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqlite3/sqlite3.dart';
+
 import '../support/fixture_settings.dart';
 
 void main() {
@@ -89,4 +93,64 @@ void main() {
     expect(result.resume, isNotNull);
     expect(result.directory, r'\\wsl.localhost\Ubuntu\home\project');
   });
+
+  test(
+    'native hub actions require matching local provenance and harness',
+    () async {
+      final linux = RemoteSessionActions(
+        databaseFile: file,
+        settings: fixtureDefaultSettings().copyWith(
+          terminal: AppSettings.terminalDefaults(AppHostPlatform.linux),
+        ),
+        fileExists: (path) async => path == '/home/dev/s.jsonl',
+        directoryExists: (path) async => path == '/home/project',
+        harnessAvailable: (name, distro) async =>
+            name == 'claude' && distro == null,
+      );
+      db.execute(
+        "update history_sessions set environment='wsl', harness='claude', source_file_path='/home/dev/s.jsonl', working_directory='/home/project'",
+      );
+      expect((await linux.inspect(row)).resume, isNull);
+      db.execute("update history_sessions set environment='linux'");
+      final result = await linux.inspect(row);
+      expect(
+        result.resume?.arguments.last,
+        "cd '/home/project' && claude --resume session",
+      );
+      expect(result.directory, '/home/project');
+      expect((await actions().inspect(row)).resume, isNull);
+    },
+  );
+
+  test(
+    'probe uses the login shell and rejects an unavailable Linux harness',
+    () async {
+      db.execute(
+        "update history_sessions set environment='linux', source_file_path='/home/dev/s.jsonl', working_directory='/home/project'",
+      );
+      for (final exit in [0, 1]) {
+        final calls = <String>[];
+        final actions = RemoteSessionActions(
+          databaseFile: file,
+          settings: fixtureDefaultSettings().copyWith(
+            terminal: AppSettings.terminalDefaults(AppHostPlatform.linux),
+          ),
+          fileExists: (_) async => true,
+          directoryExists: (_) async => true,
+          runProbe: (exe, args) async {
+            calls.addAll([exe, ...args]);
+            return ProcessResult(1, exit, '', '');
+          },
+        );
+        final result = await AppEnvironment.scoped(
+          environment: const {'SHELL': '/bin/bash'},
+          admit: (_, _, _, _) => fail('unexpected process'),
+          workingDirectory: '/tmp',
+          body: () => actions.inspect(row),
+        );
+        expect(calls, ['/bin/bash', '-l', '-c', 'command -v codex']);
+        expect(result.resume != null, exit == 0);
+      }
+    },
+  );
 }

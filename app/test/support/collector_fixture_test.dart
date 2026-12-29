@@ -1,6 +1,7 @@
 @TestOn('windows')
 library;
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:codex_sessions_viewer/src/config/app_settings.dart';
@@ -12,6 +13,48 @@ import 'package:sqlite3/sqlite3.dart';
 import 'collector_fixture.dart';
 
 void main() {
+  testWidgets('a stalled exit preserves the timed-out guard command', (
+    tester,
+  ) async {
+    final exit = Completer<int>();
+    final reported = expectLater(
+      failTimedOutFixtureCommand('resident stop', exit.future),
+      throwsA(
+        isA<StateError>().having(
+          (error) => error.message,
+          'message',
+          'Fixture command timed out: resident stop (did not exit after kill)',
+        ),
+      ),
+    );
+    await tester.pump(const Duration(seconds: 3));
+    await reported;
+    exit.complete(1);
+    await expectLater(
+      failTimedOutFixtureCommand('resident stop', exit.future),
+      throwsA(
+        isA<StateError>().having(
+          (error) => error.message,
+          'message',
+          'Fixture command timed out: resident stop',
+        ),
+      ),
+    );
+  });
+
+  test('fixture teardown checks and removes deep transcript trees', () async {
+    final root = await Directory.systemTemp.createTemp('csv_deep_');
+    final nested = Directory(
+      '${root.path}/${'a' * 110}/${'b' * 110}/subagents',
+    );
+    await nested.create(recursive: true);
+    final file = File('${nested.path}/agent.jsonl');
+    await file.writeAsString('{}');
+    expect(nested.absolute.path.length, greaterThan(260));
+    await deleteCollectorFixture(root);
+    expect(root.existsSync(), isFalse);
+  });
+
   test(
     'fixture guard reports an open SQLite handle before deleting files',
     () async {

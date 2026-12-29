@@ -51,7 +51,7 @@ class SessionListExporter {
         ..writeln(_inlineCode(row.workingDirectoryForCommands))
         ..writeln()
         ..writeln(switch (row.platform) {
-          SessionRowPlatform.macos || SessionRowPlatform.linux => '```text',
+          SessionRowPlatform.macos || SessionRowPlatform.linux => '```bash',
           SessionRowPlatform.windows ||
           SessionRowPlatform.wsl => '```powershell',
         })
@@ -264,20 +264,9 @@ class SessionListExporter {
   }
 
   String _resumeCommand(SessionRowViewModel row, {bool plain = false}) {
-    if (row.platform == SessionRowPlatform.macos ||
-        row.platform == SessionRowPlatform.linux) {
-      return 'Resume is unavailable for this source platform.';
-    }
-    final commandSet = ResumeCommandGenerator(settings: settings).build(
-      ResumeCommandSession(
-        sessionId: row.sessionId,
-        harness: row.harness,
-        sourceType: row.platform == SessionRowPlatform.wsl
-            ? ResumeSessionSourceType.wsl
-            : ResumeSessionSourceType.windows,
-        workingDirectory: row.workingDirectoryForCommands,
-      ),
-    );
+    final commandSet = ResumeCommandGenerator(
+      settings: settings,
+    ).build(row.resumeSession);
     return (plain ? null : commandSet.platformResumeCommand) ??
         commandSet.plainResumeCommand ??
         'Resume unavailable';

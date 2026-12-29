@@ -799,6 +799,7 @@ void main() {
 
     ProcessResult status(
       String? state, {
+      String? detail,
       String? error,
       String? scan,
       String? collected,
@@ -809,6 +810,7 @@ void main() {
       jsonEncode({
         'configuration': {
           'hook_state': state,
+          'hook_detail': detail,
           'error': error,
           'config': config,
         },
@@ -868,6 +870,16 @@ void main() {
         ]);
       },
     );
+
+    test('legacy notify registration still requires migration', () async {
+      const detail =
+          'Collector registered through legacy notify. Missing helper.';
+      statuses('absent', 'registered');
+      replies['codex status'] = status('different_arguments', detail: detail);
+      final hook = (await build().status()).hooks[CollectionHarness.codex]!;
+      expect(hook.state, HookInstallState.outdated);
+      expect(hook.detail, detail);
+    });
 
     test('summary is off, on, partial (outdated) or attention', () async {
       statuses('absent', 'absent');

@@ -665,6 +665,9 @@ class ResidentCollectorClient extends ChangeNotifier {
       ..filesSkipped = _sum(counts.values, 'files_skipped')
       ..filesParsed = _sum(counts.values, 'files_parsed')
       ..filesFailed = _sum(counts.values, 'files_failed')
+      ..cachedFailures = _sum(counts.values, 'cached_failures')
+      ..repeatedFailures = _sum(counts.values, 'repeated_failures')
+      ..permissionFailures = _sum(counts.values, 'permission_failures')
       ..sessionsMissing = _sum(counts.values, 'sessions_missing');
     try {
       await for (final event in _request(request)) {
@@ -697,6 +700,7 @@ class ResidentCollectorClient extends ChangeNotifier {
               orElse: () => SessionFileStatus.parseError,
             ),
             message: entry['message'] as String? ?? '',
+            currentFailure: entry['current_failure'] == true,
           ),
     ];
     final finished = progress()..finish(cancelled: cancelled);

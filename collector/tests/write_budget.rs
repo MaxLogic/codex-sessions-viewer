@@ -19,6 +19,173 @@ fn budget_test() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[test]
+fn single_file_ingest_commits_session_and_hub_bookkeeping_once() {
+    use codex_sessions_collector::{
+        claude::{self, parser::ClaudeOptions},
+        codex::{
+            self,
+            parser::SourceType,
+            scanner::{ScanOptions, ScanRoot},
+            session_index::ThreadNameEntry,
+        },
+        hub_client,
+        path_mapping::PathMapper,
+        store::{OwnerMode, Store},
+    };
+    use std::io::Write;
+    let _serial = budget_test();
+    for harness in ["codex", "claude"] {
+        let temp = support::TempDir::new("one-write");
+        let db = temp.path().join("store.sqlite");
+        let store = Store::open(&db, OwnerMode::Standalone).unwrap();
+        hub_client::enable_for_collection(&db, OwnerMode::Standalone, "http://127.0.0.1:9")
+            .unwrap();
+        let file = temp.path().join("rollout-turn.jsonl");
+        let root = ScanRoot {
+            path: file.to_str().unwrap().into(),
+            availability_root_path: None,
+            source_type: SourceType::native(),
+            source_state: "active",
+        };
+        let options = ScanOptions {
+            roots: vec![],
+            mapper: PathMapper::new(""),
+            parser: Default::default(),
+            parser_workers: 1,
+            wsl_root_retry_delays: vec![],
+            force: false,
+            thread_names: [(
+                "turn".into(),
+                ThreadNameEntry {
+                    id: "turn".into(),
+                    thread_name: "Named turn".into(),
+                    updated_at_utc: None,
+                },
+            )]
+            .into(),
+        };
+        let collect = || {
+            if harness == "codex" {
+                codex::collect_file(&store, &options, &root, false)
+            } else {
+                claude::collect_file(
+                    &store,
+                    &file,
+                    root.source_type,
+                    &options.mapper,
+                    &ClaudeOptions::default(),
+                )
+            }
+        };
+        let mut f = std::fs::File::create(&file).unwrap();
+        let header = if harness == "codex" {
+            serde_json::json!({"type":"session_meta","payload":{"id":"turn","cwd":"C:\\example\\project"}})
+        } else {
+            serde_json::json!({"type":"summary"})
+        };
+        writeln!(f, "{header}").unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({"type":"summary","padding":"x".repeat(1_100_000)})
+        )
+        .unwrap();
+        for i in 1..=2 {
+            let record = if harness == "codex" {
+                serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":format!("prompt {i}")}})
+            } else {
+                serde_json::json!({"type":"user","entrypoint":"cli","sessionId":"turn","message":{"role":"user","content":format!("prompt {i}")}})
+            };
+            writeln!(f, "{record}").unwrap();
+            // Refuse the last enqueue. Neither the checkpoint nor an earlier
+            // queue write may leak through and make a retry skip the file.
+            let pending = hub_client::pending(&store.conn).unwrap();
+            store.conn.execute_batch(
+                "create temp trigger refuse_status before insert on collector_upload_outbox
+                 when new.record_key like 'status:%' begin select raise(abort,'fixture refused status'); end;"
+            ).unwrap();
+            let error = collect().unwrap_err();
+            assert!(
+                error.to_string().contains("fixture refused status"),
+                "{error}"
+            );
+            assert_eq!(hub_client::pending(&store.conn).unwrap(), pending);
+            assert_eq!(
+                store
+                    .conn
+                    .query_row("select count(*) from messages", [], |row| row
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                i - 1
+            );
+            store
+                .conn
+                .execute_batch("drop trigger refuse_status")
+                .unwrap();
+            let r = collect().unwrap();
+            assert_eq!(
+                r.write_hold.transactions, 1,
+                "{harness} step {i}: {:?}",
+                r.write_hold
+            );
+            assert_eq!(r.write_hold.over_budget, 0);
+            assert_eq!((r.applied.sessions, r.applied.statuses), (1, 1));
+            let actual: (i64,String,String,i64) = store.conn.query_row(
+                "select message_count,scan_status,coalesce(thread_name,''),steps_since_full from sessions s join session_parse_checkpoints c on c.session_row_id=s.id",
+                [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap();
+            assert_eq!(
+                actual,
+                (
+                    i,
+                    "available".into(),
+                    if harness == "codex" {
+                        "Named turn".into()
+                    } else {
+                        String::new()
+                    },
+                    i - 1
+                )
+            );
+            assert_eq!(
+                hub_client::pending(&store.conn).unwrap(),
+                if harness == "codex" { 3 + i } else { 2 }
+            );
+        }
+        assert_eq!(collect().unwrap().write_hold.transactions, 0);
+        // No headroom left for additional work: use the original writers.
+        use codex_sessions_collector::store::write_budget::{WriteBudget, WriteBudgetScope};
+        let _budget = WriteBudgetScope::enter(WriteBudget {
+            soft: Duration::ZERO,
+            ..Default::default()
+        });
+        writeln!(f, "{}", if harness == "codex" {
+            serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"last"}})
+        } else {
+            serde_json::json!({"type":"user","sessionId":"turn","message":{"role":"user","content":"last"}})
+        }).unwrap();
+        let fallback = collect().unwrap();
+        assert!(fallback.write_hold.transactions > 1);
+        assert_eq!(
+            (fallback.applied.sessions, fallback.applied.statuses),
+            (1, 1)
+        );
+        drop(_budget);
+        if harness == "codex" {
+            // Below the resume threshold but above the Small item limit.
+            drop(f);
+            support::write_generated_session(&file, "turn", 257);
+            let isolated = collect().unwrap();
+            assert!(isolated.write_hold.transactions > 1);
+            let stored: (i64, String, String) = store.conn.query_row(
+                "select message_count,scan_status,thread_name from sessions where session_id='turn'",
+                [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))
+            ).unwrap();
+            assert_eq!(stored, (257, "available".into(), "Named turn".into()));
+        }
+    }
+}
+
 // A fresh process isolates timing opt-in from other tests' OnceLock state.
 #[test]
 fn owned_transaction_lock_accounting() {

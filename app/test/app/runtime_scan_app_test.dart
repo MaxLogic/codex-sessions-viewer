@@ -1,3 +1,5 @@
+import 'package:codex_sessions_viewer/src/platform/app_locations.dart';
+import '../support/fixture_settings.dart';
 import 'package:codex_sessions_viewer/src/ui/widgets/collector_status.dart';
 import '../support/collector_fixture.dart';
 import '../support/scripted_collector_bridge.dart';
@@ -1327,7 +1329,7 @@ void main() {
   );
 
   test(
-    'runtime refresh status reports cached available sessions separately',
+    'status counts include cached sessions independently of files parsed',
     () async {
       final temp = await Directory.systemTemp.createTemp(
         'csv_runtime_cached_status_',
@@ -1368,11 +1370,8 @@ void main() {
       expect(firstResult.rows, hasLength(1));
       expect(firstResult.persistenceFlushCount, 1);
       expect(secondResult.rows, hasLength(1));
-      expect(secondResult.statusMessage, contains('1 session available'));
-      expect(
-        secondResult.statusMessage,
-        contains('0 new or changed sessions parsed'),
-      );
+      expect(secondResult.statusMessage, contains('1 session before filters'));
+      expect(secondResult.statusMessage, contains('0 files parsed'));
     },
   );
 
@@ -3485,6 +3484,94 @@ void main() {
     );
   }
 
+  test('status counts distinguish cached failures from failed attempts', () async {
+    final root = await Directory.systemTemp.createTemp('refresh-counts-');
+    final database = File(p.join(root.path, 'viewer.sqlite'));
+    final settings = File(p.join(root.path, 'settings.toml'));
+    await SettingsRepository(settings).save(
+      AppSettings.defaults().copyWith(
+        paths: PathSettings(windowsCodexPath: root.path, wslCodexUncPath: ''),
+        logging: _testLogging(root),
+      ),
+    );
+    expect((await _migrateCollectorFixture(database)).canStartNormalUi, isTrue);
+    final bridge = ScriptedBridge();
+    var failed = 14;
+    bridge.onRequest = (request) {
+      if (request['op'] != 'scan') return;
+      bridge.emit({
+        'id': request['id'],
+        'event': 'finished',
+        'command': 'codex scan',
+        'files_found': 147600,
+        'files_parsed': 1,
+        'files_failed': failed,
+        'cached_failures': 14,
+        'repeated_failures': 0,
+        'errors_omitted': 141093,
+        'errors': List.generate(
+          100,
+          (i) => i < failed - 14
+              ? {
+                  'path': 'broken-$i.jsonl',
+                  'status': 'parse_error',
+                  'message': 'Invalid JSON at line 2.',
+                  'current_failure': true,
+                }
+              : {'path': 'skipped-$i', 'status': 'unsupported_format'},
+        ),
+      });
+      bridge.emit({'id': request['id'], 'event': 'done', 'cancelled': false});
+    };
+    final client = ResidentCollectorClient(
+      databaseFile: database,
+      settingsFile: settings,
+      start: (_, _) async {
+        bridge.emit({'event': 'bridge', 'state': 'connected'});
+        return bridge;
+      },
+    );
+    try {
+      final controller = RuntimeSessionController(
+        databaseFile: database,
+        settingsFile: settings,
+        collectorClient: client,
+      );
+      final first = await controller.refresh();
+      expect(
+        first.statusMessage,
+        'Scan finished. 0 sessions before filters. 1 file parsed. 14 files skipped after earlier failures.',
+      );
+      failed = 16;
+      final second = await controller.refresh();
+      expect(
+        second.statusMessage,
+        contains('2 files could not be parsed. See the log.'),
+      );
+      expect(second.statusMessage, isNot(contains('141093')));
+      final db = openFileBackedDatabase(database);
+      try {
+        final warnings = db.select(
+          "select details from logs where level='warning' and message='Session scan finished.'",
+        );
+        final details = jsonDecode(warnings.single['details'] as String) as Map;
+        expect(details['failed_this_scan'], 2);
+        expect(details['cached_failures'], 14);
+        expect(details['failure_examples'], hasLength(2));
+        expect(details['failure_examples'][0]['path'], 'broken-0.jsonl');
+        expect(
+          details['failure_examples'][0]['reason'],
+          'Invalid JSON at line 2.',
+        );
+      } finally {
+        db.close();
+      }
+    } finally {
+      await client.dispose();
+      await deleteCollectorFixture(root);
+    }
+  });
+
   test('omitted summary diagnostics retain totals in logs and status', () async {
     final root = await Directory.systemTemp.createTemp('cxv194-omissions-');
     final database = File(p.join(root.path, 'viewer.sqlite'));
@@ -3503,17 +3590,24 @@ void main() {
         'id': request['id'],
         'event': 'finished',
         'command': 'codex scan',
-        'files_failed': 200,
+        'files_failed': 102,
+        'repeated_failures': 1,
         'all_configured_roots_reachable': false,
         'errors_omitted': 100,
         'unreachable_paths_omitted': 100,
         'errors': List.generate(
           100,
-          (i) => {
-            'path': 'missing-$i',
-            'status': 'missing',
-            'message': 'Missing file.',
-          },
+          (i) => i == 0
+              ? {
+                  'path': 'broken.jsonl',
+                  'status': 'parse_error',
+                  'message': 'Invalid JSON.',
+                }
+              : {
+                  'path': 'missing-$i',
+                  'status': 'missing',
+                  'message': 'Missing file.',
+                },
         ),
         'cache_repair': {
           'status': 'completed',
@@ -3587,8 +3681,13 @@ void main() {
       }
       expect(
         result.statusMessage,
-        contains('100 additional session collection errors omitted.'),
+        isNot(contains('session collection errors')),
       );
+      expect(
+        result.statusMessage,
+        contains('1 file could not be parsed. See the log.'),
+      );
+      expect(result.statusMessage, contains('1 file failed again.'));
       expect(
         result.statusMessage,
         contains('100 additional unreachable paths omitted.'),
@@ -3596,7 +3695,7 @@ void main() {
       expect(
         result.statusMessage,
         contains(
-          'Session root is unreachable. Check your Windows and WSL Codex paths in Settings, then run Refresh.',
+          'Session root is unreachable. Check your session paths in Settings, then run Refresh.',
         ),
       );
       expect(
@@ -3755,8 +3854,42 @@ void main() {
     );
 
     expect(find.text('No sessions found.'), findsOneWidget);
+    expect(
+      find.text('Check your session folders in Settings, then run Refresh.'),
+      findsOneWidget,
+    );
     expect(find.text('Refresh'), findsOneWidget);
     expect(find.text('Open Settings'), findsOneWidget);
+  });
+
+  testWidgets('default filters explain how to find older sessions', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SessionsScreen(
+          initialRows: [_row('Older session', SessionRowPlatform.linux)],
+          now: () => DateTime.utc(2026, 12, 29),
+        ),
+      ),
+    );
+
+    expect(find.text('No sessions match the default filters.'), findsOneWidget);
+    expect(find.textContaining('Choose All time'), findsOneWidget);
+    expect(find.text('Open Settings'), findsNothing);
+    await tester.tap(find.bySemanticsLabel('Time range filter'));
+    await tester.pumpAndSettle();
+    final allTime = find.ancestor(
+      of: find.text('All time').last,
+      matching: find.byWidgetPredicate(
+        (widget) => widget is CheckedPopupMenuItem,
+      ),
+    );
+    await tester.ensureVisible(allTime);
+    await tester.pumpAndSettle();
+    await tester.tap(allTime);
+    await tester.pumpAndSettle();
+    expect(find.text('Older session'), findsWidgets);
   });
 
   testWidgets('filters hiding rows show a clear-filters empty state', (
@@ -3806,6 +3939,55 @@ void main() {
     expect(find.text('Loaded from runtime scan'), findsOneWidget);
   });
 
+  testWidgets(
+    'folder action explains a copied session and a failed local open',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1800, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        CodexSessionsViewerApp(
+          settingsStartup: Future.value(AppSettings.defaults()),
+          deferInitialSessionLoad: (_) {},
+        ),
+      );
+      await tester.pumpAndSettle();
+      final screen = tester.widget<SessionsScreen>(find.byType(SessionsScreen));
+      final host = SessionRowPlatform.values.byName(
+        AppLocations.currentPlatform.name,
+      );
+      for (final foreign in [true, false]) {
+        final row = _resumableRow(
+          'folder-row',
+          platform: foreign
+              ? (host == SessionRowPlatform.windows
+                    ? SessionRowPlatform.linux
+                    : SessionRowPlatform.windows)
+              : host,
+        );
+        await tester.runAsync(() async {
+          await screen.onSessionAction!(
+            SessionActionRequest(
+              row: row,
+              action: SessionRowAction.openPath,
+              payload: 'bad\u0000path',
+            ),
+          );
+        });
+        await tester.pumpAndSettle();
+        expect(
+          find.text(
+            foreign
+                ? 'This folder belongs to a different platform.'
+                : 'Could not open the session folder.',
+          ),
+          findsOneWidget,
+        );
+        await tester.pump(const Duration(seconds: 6));
+        await tester.pumpAndSettle();
+      }
+    },
+  );
+
   testWidgets('app shell launches terminal from structured arguments', (
     tester,
   ) async {
@@ -3817,7 +3999,7 @@ void main() {
         databaseStartup: Future.value(
           DatabaseStartupResult.ready(lastAppliedSchemaVersion: 3),
         ),
-        settingsStartup: Future.value(AppSettings.defaults()),
+        settingsStartup: Future.value(fixtureDefaultSettings()),
         sessionRefresh: () async =>
             SessionsRefreshResult.scanFinished([_resumableRow('resume-row')]),
         deferInitialSessionLoad: (_) {},
@@ -3852,7 +4034,7 @@ void main() {
         databaseStartup: Future.value(
           DatabaseStartupResult.ready(lastAppliedSchemaVersion: 3),
         ),
-        settingsStartup: Future.value(AppSettings.defaults()),
+        settingsStartup: Future.value(fixtureDefaultSettings()),
         sessionRefresh: () async =>
             SessionsRefreshResult.scanFinished([_resumableRow('failed-row')]),
         deferInitialSessionLoad: (_) {},
@@ -6211,13 +6393,16 @@ SessionRowViewModel _row(String title, SessionRowPlatform platform) {
   );
 }
 
-SessionRowViewModel _resumableRow(String title) {
+SessionRowViewModel _resumableRow(
+  String title, {
+  SessionRowPlatform platform = SessionRowPlatform.windows,
+}) {
   return SessionRowViewModel(
     id: title,
     sessionId: title,
     startedAtUtc: DateTime.utc(2026, 6, 14, 10),
     lastMessageAtUtc: DateTime.utc(2026, 6, 14, 11),
-    platform: SessionRowPlatform.windows,
+    platform: platform,
     project: 'Codex Viewer',
     path: r'F:\projects\MaxLogic\codex-sessions-viewer',
     workingDirectory: r'F:\projects\MaxLogic\codex-sessions-viewer',

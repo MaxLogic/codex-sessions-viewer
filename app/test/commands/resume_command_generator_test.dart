@@ -1,6 +1,8 @@
 import 'package:codex_sessions_viewer/src/commands/resume_command_generator.dart';
 import 'package:codex_sessions_viewer/src/config/app_settings.dart';
+import 'package:codex_sessions_viewer/src/platform/app_locations.dart';
 import 'package:flutter_test/flutter_test.dart';
+
 import '../support/fixture_settings.dart';
 
 void main() {
@@ -148,6 +150,7 @@ void main() {
   test('reports disabled terminal profiles without disabling plain resume', () {
     final settings = _settings().copyWith(
       terminal: const TerminalSettings(
+        host: AppHostPlatform.windows,
         defaultTerminal: 'alacritty',
         profiles: {
           'alacritty': TerminalProfileSettings(enabled: false, exe: ''),
@@ -193,6 +196,7 @@ void main() {
         linuxRootUnc: r'\\wsl.localhost\Ubuntu Dev & Test\',
       ),
       terminal: const TerminalSettings(
+        host: AppHostPlatform.windows,
         defaultTerminal: 'alacritty',
         profiles: {
           'alacritty': TerminalProfileSettings(
@@ -242,6 +246,7 @@ void main() {
   test('uses configured terminal command templates for custom profiles', () {
     final settings = _settings().copyWith(
       terminal: const TerminalSettings(
+        host: AppHostPlatform.windows,
         defaultTerminal: 'custom',
         profiles: {
           'custom': TerminalProfileSettings(
@@ -305,6 +310,7 @@ void main() {
   test('disables terminal launch for unsafe terminal profile values', () {
     final settings = _settings().copyWith(
       terminal: const TerminalSettings(
+        host: AppHostPlatform.windows,
         defaultTerminal: 'alacritty',
         profiles: {
           'alacritty': TerminalProfileSettings(
@@ -355,6 +361,7 @@ void main() {
 
 AppSettings _settings() => fixtureDefaultSettings().copyWith(
   terminal: const TerminalSettings(
+    host: AppHostPlatform.windows,
     defaultTerminal: 'alacritty',
     profiles: {
       'alacritty': TerminalProfileSettings(

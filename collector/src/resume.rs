@@ -29,7 +29,7 @@ use crate::codex::parser::Usage;
 use crate::contract::{MessageRecord, SessionSnapshot, ToolCallRecord, UsageRecord};
 use crate::dart::sha256_hex;
 
-pub const RESUME_FORMAT: i64 = 3;
+pub const RESUME_FORMAT: i64 = 8;
 pub const RESUME_MIN_BYTES: u64 = 1024 * 1024;
 pub const MAX_BLOB_BYTES: usize = 256 * 1024;
 pub const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;

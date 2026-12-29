@@ -852,6 +852,8 @@ pub(crate) fn print_report(
             "files_skipped": counts.files_skipped,
             "files_parsed": counts.files_parsed,
             "files_failed": counts.files_failed,
+            "cached_failures": counts.cached_failures,
+            "repeated_failures": counts.repeated_failures,
             "sessions_missing": counts.sessions_missing,
             "persistence_flushes": counts.persistence_flushes,
             "cache_repair": report.cache_repair,
@@ -975,7 +977,8 @@ pub(crate) fn claude_source_type(options: &Options, file: &str) -> SourceType {
             .claude_wsl_roots
             .iter()
             .any(|root| is_path_under_root(&key, root))
-            || file.starts_with("\\\\wsl"))
+            || key.starts_with("/wsl.localhost/")
+            || key.starts_with("/wsl$/"))
     {
         SourceType::Wsl
     } else {
@@ -1029,12 +1032,18 @@ fn claude_parse(options: &Options, out: &mut impl Write) -> Result<(), CliError>
         ));
     };
     let settings = load_settings(options)?;
-    let transcript =
-        crate::claude::parser::parse_transcript(file, &claude_parser_options(&settings))
-            .map_err(|error| CliError::Failed(error.display_message()))?;
+    let source_type = claude_source_type(options, file);
+    let transcript = crate::claude::parser::parse_transcript_from(
+        file,
+        source_type,
+        &claude_parser_options(&settings),
+        crate::resume::Resume::Disabled,
+    )
+    .map_err(|error| CliError::Failed(error.display_message()))?
+    .success;
     let snapshot = crate::claude::snapshot(
         file,
-        claude_source_type(options, file),
+        source_type,
         &PathMapper::new(settings.wsl_linux_root_unc.clone()),
         transcript,
     );

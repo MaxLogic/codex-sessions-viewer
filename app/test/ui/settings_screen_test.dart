@@ -58,81 +58,90 @@ void main() {
     expect(find.text('Start at sign-in'), findsOneWidget);
   });
   for (final reclaim in [false, true]) {
-    testWidgets(
-      'unavailable maintenance pause shows one accurate message (reclaim=$reclaim)',
-      (tester) async {
-        late Directory root;
-        late ApplicationMaintenance maintenance;
-        final expected = reclaim
-            ? 'Unused database space was not reclaimed because session collection could not pause. It will be retried the next time the viewer starts.'
-            : 'Database optimization was postponed because session collection could not pause. It will be retried automatically.';
-        await tester.runAsync(() async {
-          root = await Directory.systemTemp.createTemp(
-            'cxv184-maintenance-settings-',
-          );
-          final file = File('${root.path}/viewer.sqlite');
-          await DatabaseMigrator(
-            sqlRoot: Directory('../sql'),
-          ).openAndMigrate(file);
-          maintenance = ApplicationMaintenance(
-            databaseFile: file,
-            coordinator: DatabaseMaintenanceCoordinator(
-              file,
-              pauseCollector: () async => throw StateError('raw pause failure'),
-            ),
-            diskSpace: const _AmpleMaintenanceDisk(),
-            reclaimMinimumDatabaseBytes: reclaim ? 0 : 1 << 40,
-          );
-          await maintenance.configure(
-            AppSettings.fromTomlMap({
-              'pricing': {'use_external_pricing': false},
-            }),
-          );
-          final db = openFileBackedDatabase(file);
-          try {
-            if (reclaim) {
-              db.execute(
-                "update maintenance_schedules set next_due_at_utc='2099-01-01T00:00:00Z' where job_type='database_optimize'",
-              );
-              db.execute(
-                'create table filler(body blob); insert into filler values(zeroblob(4000000)); drop table filler;',
-              );
-            } else {
-              db.execute(
-                "update maintenance_schedules set next_due_at_utc=null where job_type='database_optimize'",
-              );
-            }
-          } finally {
-            db.close();
-          }
-          await maintenance.runDueJobs();
-        });
-        final semantics = tester.ensureSemantics();
+    testWidgets('postponed maintenance shows one accurate message (reclaim=$reclaim)', (
+      tester,
+    ) async {
+      late Directory root;
+      late ApplicationMaintenance maintenance;
+      final expected = reclaim
+          ? 'Unused database space was not reclaimed because session collection could not pause. It will be retried the next time the viewer starts.'
+          : 'Database optimization was postponed because session collection could not pause. It will be retried automatically.';
+      await tester.runAsync(() async {
+        root = await Directory.systemTemp.createTemp(
+          'cxv184-maintenance-settings-',
+        );
+        final file = File('${root.path}/viewer.sqlite');
+        await DatabaseMigrator(
+          sqlRoot: Directory('../sql'),
+        ).openAndMigrate(file);
+        maintenance = ApplicationMaintenance(
+          databaseFile: file,
+          coordinator: DatabaseMaintenanceCoordinator(
+            file,
+            pauseCollector: () async => throw StateError('raw pause failure'),
+          ),
+          diskSpace: const _AmpleMaintenanceDisk(),
+          reclaimMinimumDatabaseBytes: reclaim ? 0 : 1 << 40,
+        );
+        await maintenance.configure(
+          AppSettings.fromTomlMap({
+            'pricing': {'use_external_pricing': false},
+          }),
+        );
+        final db = openFileBackedDatabase(file);
         try {
-          await tester.pumpWidget(
-            MaterialApp(
-              home: SettingsScreen(maintenanceProgress: maintenance.progress),
-            ),
-          );
-          expect(find.text(expected), findsOneWidget);
-          expect(maintenance.progress!.currentWork, isNot(expected));
-          expect(maintenance.progress!.errorMessage, expected);
-          expect(find.textContaining('Try again in a moment'), findsNothing);
-          // ignore: avoid_print
-          print(
-            'maintenance_settings_text="$expected" visible_text_nodes=1 semantics=${tester.getSemantics(find.text(expected)).label}',
-          );
+          if (reclaim) {
+            db.execute(
+              "update maintenance_schedules set next_due_at_utc='2099-01-01T00:00:00Z' where job_type='database_optimize'",
+            );
+            db.execute(
+              'create table filler(body blob); insert into filler values(zeroblob(4000000)); drop table filler;',
+            );
+          } else {
+            db.execute(
+              "update maintenance_schedules set next_due_at_utc=null where job_type='database_optimize'",
+            );
+          }
         } finally {
-          await tester.pumpWidget(const SizedBox.shrink());
-          semantics.dispose();
-          await tester.runAsync(() async {
-            await maintenance.stop();
-            maintenance.dispose();
-            await root.delete(recursive: true);
-          });
+          db.close();
         }
-      },
-    );
+        await maintenance.runDueJobs();
+      });
+      final semantics = tester.ensureSemantics();
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: SettingsScreen(maintenanceProgress: maintenance.progress),
+          ),
+        );
+        expect(find.text('Database maintenance postponed'), findsOneWidget);
+        expect(find.text('Database maintenance failed'), findsNothing);
+        expect(find.text(reclaim ? 'reclaim_space' : 'optimize'), findsNothing);
+        expect(find.text('Database maintenance is not running.'), findsNothing);
+        expect(find.textContaining(RegExp(r'^0 (of 1 )?items$')), findsNothing);
+        expect(find.text(expected), findsOneWidget);
+        final announcement = tester.getSemantics(
+          find.byKey(const Key('settings-maintenance-announcement')),
+        );
+        expect(announcement.label, expected);
+        expect(find.bySemanticsLabel(expected), findsOneWidget);
+        expect(maintenance.progress!.currentWork, isNot(expected));
+        expect(maintenance.progress!.errorMessage, expected);
+        expect(find.textContaining('Try again in a moment'), findsNothing);
+        // ignore: avoid_print
+        print(
+          'maintenance_settings_text="$expected" visible_text_nodes=1 semantics=${tester.getSemantics(find.text(expected)).label}',
+        );
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        semantics.dispose();
+        await tester.runAsync(() async {
+          await maintenance.stop();
+          maintenance.dispose();
+          await root.delete(recursive: true);
+        });
+      }
+    });
   }
   testWidgets(
     'scanner helpers distinguish resident rescans from the autostart watchdog',

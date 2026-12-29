@@ -1089,13 +1089,27 @@ class RuntimeSessionController implements ProjectsRepository {
           return _writeScan(
             () => activeLogger.writeBestEffort(
               LogEntryDraft(
-                level: LogLevel.info,
+                level: result.failedThisScan > 0
+                    ? LogLevel.warning
+                    : LogLevel.info,
                 category: LogCategory.scanner,
                 message: refreshCancelled
                     ? 'Session scan cancelled.'
                     : 'Session scan finished.',
                 details: {
                   ..._progressLogDetails(result.progress),
+                  'failed_this_scan': result.failedThisScan,
+                  'failure_examples': [
+                    for (final error
+                        in result.errors
+                            .where((e) => e.currentFailure)
+                            .take(10))
+                      {
+                        'path': error.sourcePath,
+                        'status': error.status.wireName,
+                        'reason': error.message,
+                      },
+                  ],
                   'cancelled': refreshCancelled,
                   'visible_sessions': rows.length,
                   'collector': true,
@@ -2313,15 +2327,29 @@ String _statusMessage(
   required int visibleSessionCount,
   bool? cancelled,
 }) {
-  final available = _plural(visibleSessionCount, 'session');
-  final parsed = _plural(result.progress.filesParsed, 'new or changed session');
+  final available = "${_plural(visibleSessionCount, 'session')} before filters";
+  final parsed = _plural(result.progress.filesParsed, 'file');
+  final denied = result.progress.permissionFailures;
+  final failed = result.failedThisScan - denied;
+  final cached = result.progress.cachedFailures;
+  final repeated = result.progress.repeatedFailures;
+  final failures = [
+    if (failed > 0)
+      " ${_plural(failed, 'file')} could not be parsed. See the log.",
+    if (denied > 0)
+      " Access denied for ${_plural(denied, 'path')}. See the log.",
+  ].join();
+  final prior = [
+    if (repeated > 0) " ${_plural(repeated, 'file')} failed again.",
+    if (cached > 0)
+      " ${_plural(cached, 'file')} skipped after earlier failures.",
+  ].join();
   final omitted =
-      '${result.errorsOmitted > 0 ? ' ${result.errorsOmitted} additional session collection errors omitted.' : ''}'
       '${result.unreachablePathsOmitted > 0 ? ' ${result.unreachablePathsOmitted} additional unreachable paths omitted.' : ''}'
       '${result.pruneFailuresOmitted > 0 ? ' ${result.pruneFailuresOmitted} more repair problems were not listed; see the log.' : ''}'
       '${result.prunedBackupsOmitted > 0 ? ' ${result.prunedBackupsOmitted} more deleted backups were not listed; see the log.' : ''}';
   if (cancelled ?? result.cancelled) {
-    return 'Scan cancelled. $available available. $parsed parsed before cancellation.$omitted';
+    return 'Scan cancelled.$failures $available. $parsed parsed before cancellation.$prior$omitted';
   }
   if (!result.allConfiguredRootsReachable ||
       result.errors.any(
@@ -2331,17 +2359,16 @@ String _statusMessage(
         .where((error) => error.status == SessionFileStatus.pathUnreachable)
         .map((error) => error.sourcePath)
         .join('; ');
-    return 'Scan finished. $available available. $parsed parsed. '
-        '${paths.isEmpty ? 'Session root is unreachable. Check your Windows and WSL Codex paths in Settings, then run Refresh.' : 'Session root is unreachable. Unreachable paths: $paths'}$omitted';
+    return 'Scan finished.$failures $available. $parsed parsed.$prior '
+        '${paths.isEmpty ? 'Session root is unreachable. Check your session paths in Settings, then run Refresh.' : 'Session root is unreachable. Unreachable paths: $paths'}$omitted';
   }
-  if (result.progress.filesFound == 0 && visibleSessionCount == 0) {
+  if (result.progress.filesFound == 0 &&
+      visibleSessionCount == 0 &&
+      failures.isEmpty &&
+      prior.isEmpty) {
     return 'Scan finished. No supported files found.$omitted';
   }
-  final failed = result.progress.filesFailed;
-  final failures = failed == 0
-      ? ''
-      : ' ${_plural(failed, 'file')} could not be parsed.';
-  return 'Scan finished. $available available. $parsed parsed.$failures$omitted';
+  return 'Scan finished.$failures $available. $parsed parsed.$prior$omitted';
 }
 
 Future<void> _logOmittedDiagnostics(
@@ -2353,7 +2380,7 @@ Future<void> _logOmittedDiagnostics(
       'errors_omitted',
       result.errorsOmitted,
       result.errors.length,
-      'session collection errors',
+      'file diagnostics',
     ),
     (
       'unreachable_paths_omitted',
@@ -2367,7 +2394,7 @@ Future<void> _logOmittedDiagnostics(
     if (omitted <= 0) continue;
     await logger.writeBestEffort(
       LogEntryDraft(
-        level: LogLevel.warning,
+        level: key == 'errors_omitted' ? LogLevel.info : LogLevel.warning,
         category: LogCategory.scanner,
         message: '$omitted additional $label were omitted.',
         details: {
@@ -2467,7 +2494,10 @@ String _progressStatusMessage(ScanProgress progress) {
   final skipped = _plural(progress.filesSkipped, 'unchanged file');
   final parsed = _plural(progress.filesParsed, 'changed JSON file');
   final sessions = _plural(progress.filesParsed, 'valid session');
-  final failed = _plural(progress.filesFailed, 'file');
+  final failed = _plural(
+    progress.filesFailed - progress.cachedFailures - progress.repeatedFailures,
+    'file',
+  );
   final percent = _estimatedProgressPercent(progress);
   return 'Scanning... scanned $directories, found $found, skipped $skipped, parsed $parsed, '
       'found $sessions, failed to parse $failed, estimated progress $percent%, '
@@ -2496,6 +2526,9 @@ Map<String, Object?> _progressLogDetails(ScanProgress progress) => {
   'files_skipped': progress.filesSkipped,
   'files_parsed': progress.filesParsed,
   'files_failed': progress.filesFailed,
+  'cached_failures': progress.cachedFailures,
+  'repeated_failures': progress.repeatedFailures,
+  'permission_failures': progress.permissionFailures,
   'sessions_added': progress.sessionsAdded,
   'sessions_changed': progress.sessionsChanged,
   'sessions_missing': progress.sessionsMissing,

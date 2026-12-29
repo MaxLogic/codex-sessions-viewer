@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 
 import '../../commands/resume_command_generator.dart';
 import '../../commands/windows_command_line.dart';
+import '../../commands/posix_command_line.dart';
 import '../../config/app_settings.dart';
 import '../../scanner/resident_collector_client.dart';
 import '../../platform/app_locations.dart';
@@ -2203,7 +2204,11 @@ class _SessionsScreenState extends State<SessionsScreen> {
         row: row,
         action: SessionRowAction.openTerminalResume,
         payload: command,
-        launchSpec: parseWindowsCommandLine(command),
+        launchSpec:
+            (widget.settings ?? AppSettings.defaults()).terminal.platform ==
+                AppHostPlatform.windows
+            ? parseWindowsCommandLine(command)
+            : parsePosixCommandLine(command),
       ),
     );
   }
@@ -2451,24 +2456,9 @@ class _SessionsScreenState extends State<SessionsScreen> {
       await _editEvalMetadata(row);
       return;
     }
-    final commandSet =
-        row.platform == SessionRowPlatform.macos ||
-            row.platform == SessionRowPlatform.linux
-        ? const ResumeCommandSet.unavailable(
-            disabledReason: 'Resume is unavailable for this source platform.',
-          )
-        : ResumeCommandGenerator(
-            settings: widget.settings ?? AppSettings.defaults(),
-          ).build(
-            ResumeCommandSession(
-              sessionId: row.sessionId,
-              harness: row.harness,
-              sourceType: row.platform == SessionRowPlatform.wsl
-                  ? ResumeSessionSourceType.wsl
-                  : ResumeSessionSourceType.windows,
-              workingDirectory: row.workingDirectoryForCommands,
-            ),
-          );
+    final commandSet = ResumeCommandGenerator(
+      settings: widget.settings ?? AppSettings.defaults(),
+    ).build(row.resumeSession);
     final request = switch (action) {
       SessionDetailAction.openContainingFolder => SessionActionRequest(
         row: row,
@@ -3346,6 +3336,8 @@ class _SessionsEmptyState extends StatelessWidget {
         ? 'Only subagent sessions match the current filters.'
         : hasRows && hasActiveFilters
         ? 'No sessions match the current filters.'
+        : hasRows
+        ? 'No sessions match the default filters.'
         : 'No sessions found.';
     final body = isUnreachable
         ? 'Cached sessions remain visible when available. Check the configured path, then run Refresh.'
@@ -3353,7 +3345,9 @@ class _SessionsEmptyState extends StatelessWidget {
         ? 'The default Origin filter shows user sessions. Show all origins to inspect subagent sessions.'
         : hasRows && hasActiveFilters
         ? 'Try clearing filters or expanding the date range.'
-        : 'Check your Windows and WSL Codex paths in Settings, then run Refresh.';
+        : hasRows
+        ? 'Choose All time in the Time filter to see older sessions. Check More filters for archived sessions.'
+        : 'Check your session folders in Settings, then run Refresh.';
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
       child: Column(
@@ -3404,7 +3398,7 @@ class _SessionsEmptyState extends StatelessWidget {
                     icon: const AppSvgIcon(AppIcons.filterClear),
                     label: const Text('Clear filters'),
                   ),
-                ] else ...[
+                ] else if (!hasRows) ...[
                   const SizedBox(height: 12),
                   Wrap(
                     spacing: 8,
@@ -5523,24 +5517,8 @@ class _ActionsMenuState extends State<_ActionsMenu> {
     );
   }
 
-  ResumeCommandSet _commandSet(SessionRowViewModel row) {
-    if (row.platform == SessionRowPlatform.macos ||
-        row.platform == SessionRowPlatform.linux) {
-      return const ResumeCommandSet.unavailable(
-        disabledReason: 'Resume is unavailable for this source platform.',
-      );
-    }
-    return ResumeCommandGenerator(settings: settings).build(
-      ResumeCommandSession(
-        sessionId: row.sessionId,
-        harness: row.harness,
-        sourceType: row.platform == SessionRowPlatform.wsl
-            ? ResumeSessionSourceType.wsl
-            : ResumeSessionSourceType.windows,
-        workingDirectory: row.workingDirectoryForCommands,
-      ),
-    );
-  }
+  ResumeCommandSet _commandSet(SessionRowViewModel row) =>
+      ResumeCommandGenerator(settings: settings).build(row.resumeSession);
 
   String? _payloadFor(
     SessionRowViewModel row,

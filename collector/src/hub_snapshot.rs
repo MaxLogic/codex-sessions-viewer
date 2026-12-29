@@ -44,7 +44,9 @@ pub fn build(
                     working_directory_unc, title, summary, started_at_utc, last_message_at_utc,
                     models_used, input_tokens, output_tokens, cached_input_tokens, total_tokens,
                     coalesce(parser_version, 0), detected_project_id,
-                    cache_write_input_tokens, reasoning_output_tokens, project_hints_json, project_refined, scan_status
+                    cache_write_input_tokens, reasoning_output_tokens, project_hints_json, project_refined, scan_status,
+                    launch_marker, launch_originator,
+                    case when parse_options_hash is not null then message_count end as parsed_message_count
              from sessions
              where id = ?",
         )?
@@ -69,6 +71,8 @@ pub fn build(
                 session_id: source.session_id.clone(),
                 thread_name: row.get(10)?,
                 thread_source: row.get(11)?,
+                launch_marker: row.get(41)?,
+                launch_originator: row.get(42)?,
                 parent_thread_id: row.get(12)?,
                 forked_from_id: row.get(13)?,
                 history_base_thread_id: row.get(14)?,
@@ -96,6 +100,7 @@ pub fn build(
                     reasoning_output_tokens: row.get(37)?
                 },
                 parser_version: row.get(34)?,
+                parsed_message_count: row.get("parsed_message_count")?,
             };
             Ok((source, session, row.get::<_, Option<i64>>(35)?, row.get::<_, Option<String>>(38)?, row.get::<_, bool>(39)?, row.get::<_, Option<String>>(40)?))
         })
@@ -228,14 +233,19 @@ fn messages(conn: &Connection, id: &str) -> StoreResult<Vec<MessageRecord>> {
     let mut statement = conn.prepare_cached(
         "select message_index, author_type, raw_type, created_at_utc, first_line, content_plain,
                 content_preview, content_truncated, token_input, token_output, token_cached,
-                token_total, model, has_tool_calls, has_error, token_cache_write, token_reasoning
+                token_total, model, has_tool_calls, has_error, token_cache_write, token_reasoning,
+                turn_trigger, submission_evidence, claude_prompt_shape, claude_native_metadata
          from messages where session_id = ? order by message_index",
     )?;
     let rows = statement.query_map([id], |row| {
-        Ok(MessageRecord {
+        let message = MessageRecord {
             index: row.get(0)?,
             author_type: row.get(1)?,
             raw_type: row.get(2)?,
+            turn_trigger: row.get(17)?,
+            submission_evidence: row.get(18)?,
+            claude_prompt_shape: row.get(19)?,
+            claude_native_metadata: None,
             created_at_utc: row.get(3)?,
             first_line: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
             content_plain: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
@@ -252,9 +262,18 @@ fn messages(conn: &Connection, id: &str) -> StoreResult<Vec<MessageRecord>> {
             model: row.get(12)?,
             has_tool_calls: row.get::<_, Option<bool>>(13)?.unwrap_or(false),
             has_error: row.get::<_, Option<bool>>(14)?.unwrap_or(false),
-        })
+        };
+        Ok((message, row.get::<_, Option<String>>(20)?))
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    rows.map(|row| {
+        let (mut message, metadata) = row?;
+        message.claude_native_metadata = metadata
+            .map(|value| serde_json::from_str(&value))
+            .transpose()
+            .map_err(|error| StoreError::Io(std::io::Error::other(error)))?;
+        Ok(message)
+    })
+    .collect()
 }
 
 /// `message_index` is the linked message's index plus one: the writer links

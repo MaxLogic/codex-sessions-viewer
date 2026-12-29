@@ -24,8 +24,8 @@ use crate::dart::{
     truncate_utf16,
 };
 
-/// Bump when stored rows change; every Codex session is reparsed on the next
-/// scan. 5: protocol events that repeat stored content are no longer messages.
+/// Bump when existing projections need invalidation; every Codex session is
+/// reparsed on the next scan. 5: redundant protocol events stopped emitting rows.
 pub const PARSER_VERSION: i64 = 5;
 /// Changed file paths kept in a session's source extras; the total is kept
 /// alongside when a session changed more.
@@ -309,6 +309,8 @@ pub struct ParsedMessage {
     pub index: i64,
     pub author_type: AuthorType,
     pub raw_type: Option<String>,
+    pub turn_trigger: Option<String>,
+    pub submission_evidence: Option<String>,
     pub created_at_utc: Option<DartDateTime>,
     pub first_line: String,
     pub content_plain: String,
@@ -376,6 +378,8 @@ pub struct ParsedSession {
     pub session_id: Option<String>,
     pub thread_name: Option<String>,
     pub thread_source: Option<String>,
+    pub launch_marker: Option<String>,
+    pub launch_originator: Option<String>,
     pub parent_thread_id: Option<String>,
     pub forked_from_id: Option<String>,
     pub history_base_thread_id: Option<String>,
@@ -813,18 +817,12 @@ pub fn is_injected_environment_context_message(content: &str) -> bool {
     false
 }
 
-fn add_message(messages: &mut Vec<ParsedMessage>, message: ParsedMessage) {
-    if let Some(last) = messages.last_mut()
-        && last.author_type == message.author_type
-        && collapse_whitespace(&last.content_plain) == collapse_whitespace(&message.content_plain)
-    {
-        if is_echo_record(last) && !is_echo_record(&message) {
-            let index = last.index;
-            *last = ParsedMessage { index, ..message };
-        }
-        return;
-    }
-    messages.push(message);
+fn matching_echo(previous: &ParsedMessage, next: &ParsedMessage) -> bool {
+    previous.author_type == next.author_type
+        && previous.turn_trigger == next.turn_trigger
+        && (next.author_type != AuthorType::User
+            || is_echo_record(previous) != is_echo_record(next))
+        && collapse_whitespace(&previous.content_plain) == collapse_whitespace(&next.content_plain)
 }
 
 fn is_echo_record(message: &ParsedMessage) -> bool {
@@ -1006,7 +1004,7 @@ const KNOWN_PASSIVE_RESPONSE_PAYLOAD_TYPES: [&str; 2] = ["ghost_snapshot", "reas
 /// Event types that are not warned about when they are stored as raw
 /// evidence. `item_completed`/`item_started` wrap app-server items; the ones
 /// that repeat stored content are dropped before this check.
-const KNOWN_EVENT_PAYLOAD_TYPES: [&str; 24] = [
+const KNOWN_EVENT_PAYLOAD_TYPES: [&str; 26] = [
     "agent_message",
     "agent_reasoning",
     "collab_agent_interaction_end",
@@ -1028,6 +1026,8 @@ const KNOWN_EVENT_PAYLOAD_TYPES: [&str; 24] = [
     "thread_settings_applied",
     "token_count",
     "turn_aborted",
+    "turn_complete",
+    "turn_started",
     "user_message",
     "view_image_tool_call",
     "web_search_end",
@@ -1084,6 +1084,8 @@ impl Parser<'_> {
             index,
             author_type,
             raw_type,
+            turn_trigger: None,
+            submission_evidence: None,
             created_at_utc,
             first_line: first_line(content),
             content_plain,
@@ -1211,6 +1213,8 @@ impl Parser<'_> {
                 string(json, "thread_name").or_else(|| string(json, "session_name")),
             ),
             thread_source: owned(json, "thread_source"),
+            launch_marker: None,
+            launch_originator: None,
             parent_thread_id: owned(json, "parent_thread_id"),
             forked_from_id: None,
             history_base_thread_id: None,
@@ -1501,6 +1505,12 @@ struct JsonlState {
     session_id: Option<String>,
     thread_name: Option<String>,
     thread_source: Option<String>,
+    launch_marker: Option<String>,
+    launch_originator: Option<String>,
+    // Only populated for a locally started turn with explicit attribution.
+    active_turn_trigger: Option<(String, String)>,
+    active_turn_id: Option<String>,
+    echo_previous: bool,
     parent_thread_id: Option<String>,
     forked_from_id: Option<String>,
     history_base_thread_id: Option<String>,
@@ -1778,6 +1788,11 @@ impl JsonlState {
             session_id: None,
             thread_name: None,
             thread_source: None,
+            launch_marker: None,
+            launch_originator: None,
+            active_turn_trigger: None,
+            active_turn_id: None,
+            echo_previous: false,
             parent_thread_id: None,
             forked_from_id: None,
             history_base_thread_id: None,
@@ -1838,6 +1853,27 @@ impl JsonlState {
         )
     }
 
+    fn add_message(&mut self, message: ParsedMessage) {
+        let within_turn = std::mem::replace(&mut self.echo_previous, true);
+        if within_turn
+            && let Some(last) = self.messages.last_mut()
+            && matching_echo(last, &message)
+        {
+            if is_echo_record(last) && !is_echo_record(&message) {
+                let index = last.index;
+                *last = ParsedMessage { index, ..message };
+            }
+            return;
+        }
+        self.messages.push(message);
+    }
+
+    fn end_submission_window(&mut self) {
+        self.active_turn_trigger = None;
+        self.active_turn_id = None;
+        self.echo_previous = false;
+    }
+
     fn record(&mut self, record: &Map<String, Value>, parser: &Parser<'_>) {
         let message_count = state_value!(self, self.message_count());
         let tool_count = state_value!(self, self.tool_count());
@@ -1854,6 +1890,13 @@ impl JsonlState {
         if record_type == Some("turn_context") {
             if self.inherited(record) {
                 return;
+            }
+            // Legacy contexts without a turn ID can appear between a
+            // user_message echo and its response_item.
+            if let Some(id) = string(payload, "turn_id")
+                && self.active_turn_id.as_deref() != Some(id)
+            {
+                self.end_submission_window();
             }
             self.turn_ordinal = Some(state_value!(
                 self,
@@ -1958,7 +2001,7 @@ impl JsonlState {
             {
                 self.add_model(model);
             }
-            let message = ParsedMessage {
+            let mut message = ParsedMessage {
                 usage: message_usage,
                 model,
                 ..parser.message(
@@ -1969,7 +2012,8 @@ impl JsonlState {
                     &content,
                 )
             };
-            add_message(&mut self.messages, message);
+            self.record_submission_evidence(record, Some(payload), &mut message);
+            self.add_message(message);
             self.last_message_at_utc = max_date_time(self.last_message_at_utc, timestamp);
             return;
         }
@@ -1985,14 +2029,15 @@ impl JsonlState {
             if author_type == AuthorType::User && is_injected_environment_context_message(content) {
                 return;
             }
-            let message = parser.message(
+            let mut message = parser.message(
                 message_count,
                 author_type,
                 payload_type.map(str::to_owned),
                 timestamp,
                 content,
             );
-            add_message(&mut self.messages, message);
+            self.record_submission_evidence(record, None, &mut message);
+            self.add_message(message);
             self.last_message_at_utc = max_date_time(self.last_message_at_utc, timestamp);
             return;
         }
@@ -2058,7 +2103,7 @@ impl JsonlState {
                 timestamp,
                 &content,
             );
-            add_message(&mut self.messages, message);
+            self.add_message(message);
             self.last_message_at_utc = max_date_time(self.last_message_at_utc, timestamp);
             return;
         }
@@ -2076,7 +2121,7 @@ impl JsonlState {
                 timestamp,
                 &content,
             );
-            add_message(&mut self.messages, message);
+            self.add_message(message);
             self.last_message_at_utc = max_date_time(self.last_message_at_utc, timestamp);
             return;
         }
@@ -2110,7 +2155,7 @@ impl JsonlState {
             timestamp,
             &content,
         );
-        add_message(&mut self.messages, message);
+        self.add_message(message);
         self.last_message_at_utc = max_date_time(self.last_message_at_utc, timestamp);
     }
 
@@ -2176,8 +2221,35 @@ impl JsonlState {
                 }
                 true
             }
-            Some("task_complete") => {
-                if let Some(error) = task_error(payload) {
+            Some("task_started" | "turn_started") => {
+                if !self.inherited(record) {
+                    self.end_submission_window();
+                    self.active_turn_id = owned(payload, "turn_id");
+                    let attribution = object(payload, "turn_attribution");
+                    self.active_turn_trigger = string(payload, "turn_id")
+                        .filter(|id| {
+                            !trim(id).is_empty() && Some(*id) == string(attribution, "turn_id")
+                        })
+                        .zip(
+                            string(attribution, "turn_trigger")
+                                .filter(|trigger| !trim(trigger).is_empty()),
+                        )
+                        .map(|(id, trigger)| (id.to_owned(), trigger.to_owned()));
+                }
+                true
+            }
+            Some("turn_aborted" | "task_complete" | "turn_complete") => {
+                if !self.inherited(record)
+                    && (self.active_turn_id.is_none()
+                        || string(payload, "turn_id").is_none_or(|finished| {
+                            self.active_turn_id.as_deref() == Some(finished)
+                        }))
+                {
+                    self.end_submission_window();
+                }
+                if payload_type != Some("turn_aborted")
+                    && let Some(error) = task_error(payload)
+                {
                     let message = ParsedMessage {
                         has_error: true,
                         ..parser.message(
@@ -2194,17 +2266,45 @@ impl JsonlState {
                             &error,
                         )
                     };
-                    add_message(&mut self.messages, message);
+                    self.add_message(message);
                     self.last_message_at_utc = max_date_time(self.last_message_at_utc, timestamp);
                 }
                 true
             }
-            Some(
-                "exec_command_end" | "task_started" | "context_compacted" | "turn_aborted"
-                | "agent_reasoning",
-            ) => true,
+            Some("exec_command_end" | "context_compacted" | "agent_reasoning") => true,
             _ => false,
         }
+    }
+
+    fn record_submission_evidence(
+        &self,
+        record: &Map<String, Value>,
+        response: Option<&Map<String, Value>>,
+        message: &mut ParsedMessage,
+    ) {
+        if message.author_type != AuthorType::User || self.inherited(record) {
+            return;
+        }
+        message.turn_trigger = self
+            .active_turn_trigger
+            .as_ref()
+            .map(|(_, trigger)| trigger.clone());
+        let metadata =
+            response.map(|payload| object(payload, "internal_chat_message_metadata_passthrough"));
+        let kinds = metadata
+            .and_then(|metadata| metadata.get("content_item_kinds"))
+            .and_then(Value::as_array);
+        message.submission_evidence = kinds.and_then(|kinds| {
+            let labels = kinds
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<Vec<_>>>()?;
+            match labels.as_slice() {
+                [kind] => Some((*kind).to_owned()),
+                [] => None,
+                _ => serde_json::to_string(&labels).ok(),
+            }
+        });
     }
 
     fn session_meta(&mut self, payload: &Map<String, Value>, timestamp: Option<DartDateTime>) {
@@ -2239,7 +2339,17 @@ impl JsonlState {
         if let Some(value) = int(payload, "subagent_depth") {
             self.subagent_depth = Some(value);
         }
+        self.launch_originator =
+            owned(payload, "originator").filter(|value| !trim(value).is_empty());
         let source = object(payload, "source");
+        self.launch_marker = owned(payload, "source")
+            .filter(|value| !trim(value).is_empty())
+            .or_else(|| {
+                ["subagent", "internal", "custom"]
+                    .into_iter()
+                    .find(|tag| source.contains_key(*tag))
+                    .map(str::to_owned)
+            });
         let subagent = object(source, "subagent");
         let thread_spawn = object(subagent, "thread_spawn");
         if !subagent.is_empty() || !thread_spawn.is_empty() {
@@ -2415,6 +2525,8 @@ impl JsonlState {
             session_id: self.session_id,
             thread_name: self.thread_name,
             thread_source: self.thread_source,
+            launch_marker: self.launch_marker,
+            launch_originator: self.launch_originator,
             parent_thread_id: self.parent_thread_id,
             forked_from_id: self.forked_from_id,
             history_base_thread_id: self.history_base_thread_id,

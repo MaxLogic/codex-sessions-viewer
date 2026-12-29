@@ -102,16 +102,68 @@ BeforeAll {
     $script:context = New-TestEnvironment
 }
 Describe 'Shared PowerShell test profile boundary' {
+    It 'reuses pre-resolved packages for approved Flutter test commands' {
+        $app = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../app'))
+        $flutter = Join-Path $script:context.Root 'flutter.bat'
+        Set-Content -LiteralPath $flutter -Value '@echo %*' -Encoding Ascii
+        $savedPath = $env:PATH
+        try {
+            $env:PATH = $script:context.Root + ';' + $savedPath
+            Invoke-TestProcess $script:context $flutter @('test') -WorkingDirectory $app |
+                Should -BeExactly 'test --no-pub'
+            Invoke-TestProcess $script:context $flutter @('test', 'integration_test') -WorkingDirectory $app |
+                Should -BeExactly 'test integration_test --no-pub'
+            $target = 'test/commands/windows_command_line_test.dart'
+            Invoke-TestProcess $script:context $flutter @('test', '--machine', $target) -WorkingDirectory $app |
+                Should -BeExactly "test --machine $target --no-pub"
+            { Invoke-TestProcess $script:context $flutter @('test', '--unlisted') -WorkingDirectory $app } |
+                Should -Throw '*rejected executable/arguments*'
+        } finally {
+            $env:PATH = $savedPath
+        }
+    }
+
+    It 'passes <Kind> PUB_CACHE safely to a native child' -ForEach @(
+        @{ Kind = 'absent' }, @{ Kind = 'empty' }, @{ Kind = 'absolute' }
+    ) {
+        $saved = [Environment]::GetEnvironmentVariable('PUB_CACHE', 'Process')
+        $python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+        $cache = Join-Path $script:context.Root 'custom pub cache'
+        try {
+            $value = switch ($Kind) {
+                'absolute' { $cache }
+                'empty' { '' }
+                'absent' { [NullString]::Value }
+            }
+            [Environment]::SetEnvironmentVariable('PUB_CACHE', $value, 'Process')
+            $isolated = New-TestEnvironment -Parent $script:context.Root
+            Invoke-TestEnvironment $isolated {
+                $actual = & $python -I -c "import os; print(os.environ.get('PUB_CACHE', '<absent>'))"
+                $LASTEXITCODE | Should -Be 0
+                if ($Kind -eq 'absolute') {
+                    $actual | Should -BeExactly $cache
+                } else {
+                    $actual | Should -BeExactly '<absent>'
+                }
+            }
+        } finally {
+            if ($null -eq $saved) { $saved = [NullString]::Value }
+            [Environment]::SetEnvironmentVariable('PUB_CACHE', $saved, 'Process')
+        }
+    }
+
     It 'roundtrips absent and empty environment entries after <Mode>' -ForEach @(
         @{ Mode = 'success' }, @{ Mode = 'exception' }, @{ Mode = 'native nonzero exit' }
     ) {
         $keys = @('PUB_CACHE', 'HOME', 'INCLUDE', 'CXV_TEST_INHERITED_SENTINEL')
         $saved = [Environment]::GetEnvironmentVariables('Process')
         $python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-        $probe = 'import os,json; print(json.dumps({k:os.environ.get(k) for k in ["PUB_CACHE","HOME","INCLUDE","CXV_TEST_INHERITED_SENTINEL"]}))'
+        $probe = "import os,json; print(json.dumps({k:os.environ.get(k) for k in 'PUB_CACHE HOME INCLUDE CXV_TEST_INHERITED_SENTINEL'.split()}))"
         try {
             foreach ($key in @('PUB_CACHE', 'HOME')) { [Environment]::SetEnvironmentVariable($key, [NullString]::Value, 'Process') }
             [Environment]::SetEnvironmentVariable('INCLUDE', '', 'Process')
+            # .NET Framework removes a variable when assigned an empty string.
+            $emptySupported = [Environment]::GetEnvironmentVariables('Process').Contains('INCLUDE')
             [Environment]::SetEnvironmentVariable('CXV_TEST_INHERITED_SENTINEL', 'inherited', 'Process')
             $isolated = New-TestEnvironment -Parent $script:context.Root
             $operation = {
@@ -120,9 +172,9 @@ Describe 'Shared PowerShell test profile boundary' {
                     $null -eq $native.CXV_TEST_INHERITED_SENTINEL | Should -BeTrue
                     [Environment]::GetEnvironmentVariables('Process').Contains('CXV_TEST_INHERITED_SENTINEL') | Should -BeFalse
                     $native.HOME | Should -Be $isolated.Variables['HOME']
-                    $native.PUB_CACHE | Should -Be $isolated.Variables['PUB_CACHE']
-                    $native.INCLUDE | Should -BeExactly ''
-                    $null -eq $native.INCLUDE | Should -BeFalse
+                    $null -eq $native.PUB_CACHE | Should -BeTrue
+                    ($null -ne $native.INCLUDE) | Should -Be $emptySupported
+                    if ($emptySupported) { $native.INCLUDE | Should -BeExactly '' }
                     if ($Mode -eq 'exception') { throw 'environment roundtrip probe' }
                 }
             }
@@ -134,14 +186,14 @@ Describe 'Shared PowerShell test profile boundary' {
             } else { & $operation }
             $restored = [Environment]::GetEnvironmentVariables('Process')
             foreach ($key in @('PUB_CACHE', 'HOME')) { $restored.Contains($key) | Should -BeFalse }
-            $restored.Contains('INCLUDE') | Should -BeTrue
-            $restored['INCLUDE'] | Should -BeExactly ''
+            $restored.Contains('INCLUDE') | Should -Be $emptySupported
+            if ($emptySupported) { $restored['INCLUDE'] | Should -BeExactly '' }
             $restored['CXV_TEST_INHERITED_SENTINEL'] | Should -BeExactly 'inherited'
             $native = (& $python -I -c $probe) | ConvertFrom-Json
             $null -eq $native.PUB_CACHE | Should -BeTrue
             $null -eq $native.HOME | Should -BeTrue
-            $native.INCLUDE | Should -BeExactly ''
-            $null -eq $native.INCLUDE | Should -BeFalse
+            ($null -ne $native.INCLUDE) | Should -Be $emptySupported
+            if ($emptySupported) { $native.INCLUDE | Should -BeExactly '' }
             $native.CXV_TEST_INHERITED_SENTINEL | Should -BeExactly 'inherited'
         } finally {
             foreach ($key in $keys) {

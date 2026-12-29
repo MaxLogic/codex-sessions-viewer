@@ -2,7 +2,26 @@
 
 import 'package:codex_sessions_viewer/src/config/app_settings.dart';
 
-enum ResumeSessionSourceType { windows, wsl }
+import '../platform/app_locations.dart';
+import 'posix_command_line.dart';
+
+enum ResumeSessionSourceType {
+  windows,
+  wsl,
+  macos,
+  linux;
+
+  bool get nativePosix => this == linux || this == macos;
+
+  bool canLaunchOn(AppHostPlatform host) =>
+      host != AppHostPlatform.macos && isLocalTo(host);
+
+  bool isLocalTo(AppHostPlatform host) => switch (host) {
+    AppHostPlatform.windows => this == windows || this == wsl,
+    AppHostPlatform.linux => this == linux,
+    AppHostPlatform.macos => this == macos,
+  };
+}
 
 class ResumeCommandSession {
   const ResumeCommandSession({
@@ -46,16 +65,26 @@ class ResumeCommandGenerator {
       );
     }
 
-    // Terminal profiles start in the session folder, so they run the bare
-    // command. Claude Code looks sessions up per project folder, so copied
-    // commands change to that folder first.
+    if (session.sourceType.nativePosix &&
+        (!session.workingDirectory.startsWith('/') ||
+            session.workingDirectory.contains(RegExp(r'[\x00\r\n]')))) {
+      return const ResumeCommandSet.unavailable(
+        disabledReason: 'Resume requires an absolute working directory.',
+      );
+    }
+
+    // Windows terminal templates supply the working directory. POSIX shells
+    // and copied Claude commands need to change directory themselves.
     final bareCommand = harness == 'claude'
         ? 'claude --resume $sessionId'
         : _plainCodexCommand('resume', sessionId);
-    final plainCommand = harness == 'claude'
+    final plainCommand = harness == 'claude' || session.sourceType.nativePosix
         ? _inWorkingDirectory(session, bareCommand)
         : bareCommand;
-    final plainForkCommand = _plainCodexCommand('fork', sessionId);
+    final fork = _plainCodexCommand('fork', sessionId);
+    final plainForkCommand = session.sourceType.nativePosix
+        ? _inWorkingDirectory(session, fork)
+        : fork;
     final bashResumeCommand = harness == 'claude'
         ? _bashCommand(['claude', '--resume', sessionId])
         : _bashCodexCommand('resume', sessionId);
@@ -70,10 +99,13 @@ class ResumeCommandGenerator {
       plainForkCommand,
       bashForkCommand,
     );
+    final launchCommand = session.sourceType.nativePosix
+        ? plainCommand
+        : bareCommand;
     final terminalCommand = _terminalCommand(
       settings.terminal.defaultTerminal,
       session,
-      bareCommand,
+      launchCommand,
       bashResumeCommand,
     );
     final terminalForkCommand = _terminalCommand(
@@ -101,7 +133,7 @@ class ResumeCommandGenerator {
       terminalLaunchCommandFor: (profileName) => _terminalCommand(
         profileName,
         session,
-        bareCommand,
+        launchCommand,
         bashResumeCommand,
       ).command,
     );
@@ -111,6 +143,9 @@ class ResumeCommandGenerator {
   /// (`pushd`) for Windows sessions, or in bash for WSL sessions. Without a
   /// folder that can be quoted safely the bare command is returned.
   String _inWorkingDirectory(ResumeCommandSession session, String command) {
+    if (session.sourceType.nativePosix) {
+      return 'cd ${quotePosixArgument(session.workingDirectory)} && $command';
+    }
     final folder = session.workingDirectory.trim();
     if (folder.isEmpty || _hasUnsafeShellActiveChars(folder)) {
       return command;
@@ -119,7 +154,10 @@ class ResumeCommandGenerator {
       // cmd.exe expands %NAME% even inside double quotes.
       ResumeSessionSourceType.windows =>
         folder.contains('%') ? command : 'pushd "$folder" && $command',
-      ResumeSessionSourceType.wsl => 'cd ${_quoteBashArg(folder)} && $command',
+      ResumeSessionSourceType.linux ||
+      ResumeSessionSourceType.macos ||
+      ResumeSessionSourceType.wsl =>
+        'cd ${quotePosixArgument(folder)} && $command',
     };
   }
 
@@ -129,6 +167,8 @@ class ResumeCommandGenerator {
     String bashCommand,
   ) {
     return switch (session.sourceType) {
+      ResumeSessionSourceType.linux ||
+      ResumeSessionSourceType.macos ||
       ResumeSessionSourceType.windows => plainCommand,
       ResumeSessionSourceType.wsl =>
         _hasUnsafeShellActiveChars(settings.wsl.distro) ||
@@ -146,6 +186,11 @@ class ResumeCommandGenerator {
     String plainCommand,
     String bashResumeCommand,
   ) {
+    if (!session.sourceType.canLaunchOn(settings.terminal.platform)) {
+      return const _TerminalCommand.disabled(
+        'This session cannot be launched on this computer.',
+      );
+    }
     final profile = settings.terminal.profiles[profileName];
     if (profile == null || !profile.enabled || profile.exe.trim().isEmpty) {
       return _TerminalCommand.disabled(
@@ -153,10 +198,34 @@ class ResumeCommandGenerator {
       );
     }
 
-    final template = switch (session.sourceType) {
-      ResumeSessionSourceType.windows => profile.windowsCommand,
-      ResumeSessionSourceType.wsl => profile.wslCommand,
-    };
+    if (session.sourceType.nativePosix) {
+      if (profile.exe.contains(RegExp(r'[\x00\r\n]')) ||
+          profile.exe.contains('\\') ||
+          profile.exe.toLowerCase().endsWith('.exe')) {
+        return const _TerminalCommand.disabled(
+          'Select a native terminal profile.',
+        );
+      }
+      final args = [
+        if (profileName == 'gnome-terminal')
+          '--'
+        else if (profileName != 'kitty')
+          '-e',
+        loginShell,
+        '-l',
+        '-c',
+        plainCommand,
+      ];
+      return _TerminalCommand(
+        command: [profile.exe, ...args].map(quotePosixArgument).join(' '),
+        launchSpec: TerminalLaunchSpec(
+          executable: profile.exe,
+          arguments: args,
+        ),
+      );
+    }
+    final wsl = session.sourceType == ResumeSessionSourceType.wsl;
+    final template = wsl ? profile.wslCommand : profile.windowsCommand;
     if (template.trim().isEmpty) {
       return _TerminalCommand.disabled(
         'Terminal profile command template is missing: $profileName.',
@@ -171,10 +240,7 @@ class ResumeCommandGenerator {
       );
     }
 
-    final resumeCommand = switch (session.sourceType) {
-      ResumeSessionSourceType.windows => plainCommand,
-      ResumeSessionSourceType.wsl => bashResumeCommand,
-    };
+    final resumeCommand = wsl ? bashResumeCommand : plainCommand;
     final rawValues = {
       'terminal_exe': profile.exe,
       'working_dir': session.workingDirectory,
@@ -330,15 +396,14 @@ bool _isSafeSessionId(String sessionId) =>
 bool _hasUnsafeShellActiveChars(String value) =>
     RegExp(r'["$`\r\n]').hasMatch(value);
 
-String _bashCommand(List<String> args) => args.map(_quoteBashArg).join(' ');
+String _bashCommand(List<String> args) =>
+    args.map(quotePosixArgument).join(' ');
 
 String _plainCodexCommand(String action, String sessionId) =>
     'codex $action $sessionId';
 
 String _bashCodexCommand(String action, String sessionId) =>
     _bashCommand(['codex', action, sessionId]);
-
-String _quoteBashArg(String value) => "'${value.replaceAll("'", "'\"'\"'")}'";
 
 String _expandTemplate(String template, Map<String, String> values) {
   var result = template;
