@@ -653,26 +653,14 @@ pub fn collect_file_with(
             // directory or a folder-name fallback is resolved again.
             let kept = stored_wsl_project(store, &parsed)?;
             let mut hints = refined_project_hints(std::slice::from_ref(&parsed), false);
-            match kept {
-                Some(hint) => hints.hints.push(hint),
-                None => {
-                    if let Some(directory) =
-                        parsed.working_directory.as_deref().map(crate::dart::trim)
-                        && parsed.source_type == SourceType::Wsl
-                        && !directory.is_empty()
-                    {
-                        let names = crate::timing::timed("project hints: wsl resolve", || {
-                            resolve_wsl(&[directory.to_owned()])
-                        });
-                        hints
-                            .hints
-                            .extend(names.into_iter().map(|(path, name)| ProjectHint {
-                                working_directory: path,
-                                project_name: name,
-                            }));
-                    }
-                }
-            }
+            let unresolved = parsed
+                .working_directory
+                .as_deref()
+                .map(crate::dart::trim)
+                .filter(|dir| {
+                    parsed.source_type == SourceType::Wsl && kept.is_none() && !dir.is_empty()
+                });
+            hints.hints.extend(kept);
             let name = session_id
                 .as_deref()
                 .and_then(|id| options.thread_names.get(crate::dart::trim(id)))
@@ -681,7 +669,14 @@ pub fn collect_file_with(
                     session_id: entry.id.clone(),
                     thread_name: entry.thread_name.clone(),
                 });
-            let mut metadata = writer::FileMetadata::new(status, Some(hints), name)?;
+            // Commit first if a cold WSL start could delay visibility.
+            let (mut metadata, deferred) = match unresolved {
+                Some(dir) => (None, Some((dir, hints, name, status))),
+                None => (
+                    Some(writer::FileMetadata::new(status, Some(hints), name)?),
+                    None,
+                ),
+            };
             let is_delta = parsed_result.scope.is_some();
             let delta = parsed_result
                 .scope
@@ -696,7 +691,7 @@ pub fn collect_file_with(
                     )
                 });
             let stale = if let Some(delta) = delta {
-                writer::apply_deltas_with_metadata(&store.conn, vec![delta], Some(&mut metadata))?
+                writer::apply_deltas_with_metadata(&store.conn, vec![delta], metadata.as_mut())?
                     == [writer::DeltaOutcome::Stale]
             } else {
                 false
@@ -725,13 +720,27 @@ pub fn collect_file_with(
                     vec![full],
                     records,
                     Some(options.parser.into()),
-                    Some(&mut metadata),
+                    metadata.as_mut(),
                 )?;
             } else {
                 applied.sessions = 1;
             }
             phases.mark("write session");
-            applied.add(&metadata.finish(&store.conn)?);
+            if let Some((directory, mut hints, name, status)) = deferred {
+                let names = crate::timing::timed("project hints: wsl resolve", || {
+                    resolve_wsl(&[directory.to_owned()])
+                });
+                hints
+                    .hints
+                    .extend(names.into_iter().map(|(path, name)| ProjectHint {
+                        working_directory: path,
+                        project_name: name,
+                    }));
+                metadata = Some(writer::FileMetadata::new(status, Some(hints), name)?);
+            }
+            if let Some(extra) = metadata {
+                applied.add(&extra.finish(&store.conn)?);
+            }
             None
         }
         Err(error) => {

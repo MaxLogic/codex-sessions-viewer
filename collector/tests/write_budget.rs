@@ -170,6 +170,19 @@ fn single_file_ingest_commits_session_and_hub_bookkeeping_once() {
             (fallback.applied.sessions, fallback.applied.statuses),
             (1, 1)
         );
+        drop(_budget);
+        if harness == "codex" {
+            // Below the resume threshold but above the Small item limit.
+            drop(f);
+            support::write_generated_session(&file, "turn", 257);
+            let isolated = collect().unwrap();
+            assert!(isolated.write_hold.transactions > 1);
+            let stored: (i64, String, String) = store.conn.query_row(
+                "select message_count,scan_status,thread_name from sessions where session_id='turn'",
+                [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))
+            ).unwrap();
+            assert_eq!(stored, (257, "available".into(), "Named turn".into()));
+        }
     }
 }
 

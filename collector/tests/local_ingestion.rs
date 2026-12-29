@@ -3606,6 +3606,16 @@ fn a_wsl_reingest_reuses_only_a_project_a_resolver_found() {
             .map(|(path, name)| ((*path).to_owned(), (*name).to_owned()))
             .collect();
         codex::collect_file_with(&store, &options, &root, |paths| {
+            // A cold distro can take seconds. Another connection must
+            // already see this session and its current working directory.
+            let visible: String = open(&db)
+                .query_row(
+                    "select working_directory_display from sessions",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(visible, paths[0]);
             asked.borrow_mut().extend(paths.iter().cloned());
             paths
                 .iter()
