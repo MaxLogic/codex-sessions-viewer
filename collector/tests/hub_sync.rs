@@ -1490,6 +1490,85 @@ fn session_count(hub: &Hub, machine: &str) -> usize {
 }
 
 #[test]
+fn same_revision_replays_preserve_local_and_hub_messages() {
+    let temp = TempDir::new("revision_replay");
+    let hub = start(&temp);
+    let store = Store::open(&temp.path().join("local.sqlite"), OwnerMode::Standalone).unwrap();
+    let mut full = sample_snapshot("replay");
+    for index in 1..3 {
+        let mut message = full.messages[0].clone();
+        message.index = index;
+        message.content_plain = format!("retained {index}");
+        full.messages.push(message);
+    }
+    let mut states = Vec::new();
+    for (sequence, count, anonymous) in [
+        (1, 3, false),
+        (2, 1, false),
+        (3, 0, false),
+        (4, 3, true),
+        (5, 1, false),
+    ] {
+        let mut snapshot = full.clone();
+        snapshot.messages.truncate(count);
+        if anonymous {
+            snapshot.session.session_id = None;
+            snapshot.source.path = snapshot.source.path.to_uppercase();
+        }
+        if sequence == 5 {
+            snapshot.source.size += 1;
+        }
+        let envelope = Envelope::new(Record::SessionSnapshot(Box::new(snapshot)));
+        let wire = serde_json::to_value(&envelope).unwrap();
+        store.apply(vec![envelope]).unwrap();
+        upload(
+            &hub,
+            MACHINE_A_TOKEN,
+            sequence,
+            &format!("replay-{sequence}"),
+            vec![wire],
+        )
+        .unwrap();
+        let state = |sql| {
+            let local = store
+                .conn
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap();
+            (local, hub_rows(&temp, sql))
+        };
+        states.push((
+            state("select count(*) from sessions"),
+            state("select count(*) from messages"),
+        ));
+    }
+    let retained = ((1, 1), (3, 3));
+    assert_eq!(
+        states,
+        [retained, retained, retained, retained, ((1, 1), (1, 1))]
+    );
+
+    // Only the local parser can authoritatively reparse an unchanged file.
+    full.source.size += 1;
+    full.messages.clear();
+    full.tool_calls.clear();
+    codex_sessions_collector::store::writer::apply_session_batch_with_checkpoints(
+        &store.conn,
+        vec![full],
+        Default::default(),
+        Some(codex_sessions_collector::codex::parser::ParserOptions::default().into()),
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .conn
+            .query_row("select count(*) from messages", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn hub_authenticates_and_keeps_machine_histories_separate() {
     let temp = TempDir::new("hub_auth");
     let hub = start(&temp);

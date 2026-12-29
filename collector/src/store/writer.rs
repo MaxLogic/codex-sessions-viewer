@@ -849,6 +849,12 @@ pub fn apply_session_batch_with_checkpoints(
                 ..
             } = unit;
             check_parser_version(conn, &snapshot.harness)?;
+            // Only a direct scan supplies parser options. Neither an imported
+            // record nor a hub upload can assert that it reparsed the file.
+            if parse_options_hash.is_none() && redundant_replay(conn, &id, &snapshot, &candidates)?
+            {
+                return Ok(());
+            }
             let resolver = snapshot_resolver(&snapshot);
             let replaced = crate::timing::timed("write: session total", || {
                 upsert_session(
@@ -945,6 +951,61 @@ fn clean_display_summary(value: Option<&str>) -> String {
         return String::new();
     }
     trimmed.to_owned()
+}
+
+/// Decide inside the write transaction, before merging identities, removing
+/// checkpoints or queueing a path-only key that has no stored session.
+fn redundant_replay(
+    conn: &Connection,
+    id: &str,
+    snapshot: &SessionSnapshot,
+    candidates: &[String],
+) -> StoreResult<bool> {
+    let source = &snapshot.source;
+    let anonymous = snapshot
+        .session
+        .session_id
+        .as_deref()
+        .is_none_or(|s| trim(s).is_empty());
+    // With no native ID the computed key can differ from the stored one.
+    // Otherwise limit the lookup to the indexed keys this write can replace.
+    let mut stmt = conn.prepare_cached(if anonymous {
+        "select source_file_path, modified_utc from sessions
+         where harness=?1 and source_type=?2 and file_size=?3
+           and (message_count > ?4 or id <> ?5)"
+    } else {
+        "select source_file_path, modified_utc from sessions
+         where harness=?1 and source_type=?2 and file_size=?3
+           and message_count > ?4 and id in (select value from json_each(?5))"
+    })?;
+    let keys = if anonymous {
+        id.to_owned()
+    } else {
+        serde_json::to_string(candidates).expect("identity IDs serialize")
+    };
+    let mut rows = stmt.query(params![
+        snapshot.harness,
+        source.environment,
+        source.size as i64,
+        snapshot.messages.len() as i64,
+        keys
+    ])?;
+    let sensitive = physical_paths_are_case_sensitive(source_type(snapshot));
+    while let Some(row) = rows.next()? {
+        let stored_path: String = row.get(0)?;
+        let timestamp: Option<String> = row.get(1)?;
+        if normalize_identity_path(&stored_path, sensitive)
+            == normalize_identity_path(&source.path, sensitive)
+            && timestamp.is_some_and(|t| {
+                t == source.modified_utc
+                    || parse_time(Some(&t))
+                        .is_some_and(|time| Some(time) == parse_time(Some(&source.modified_utc)))
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn candidate_should_replace(
