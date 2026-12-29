@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Upgraded to Flutter 3.50.4 and the native window and display APIs. Window
+  placement now ignores minimized coordinates and saves the latest bounds
+  during rapid resizes.
+
 - `query search` chooses its page on narrow columns and reads message text and
   snippets only for the returned rows. With project, path, harness or machine
   filters it can start from the matching sessions instead of every full-text

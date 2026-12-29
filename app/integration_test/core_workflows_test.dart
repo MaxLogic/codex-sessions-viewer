@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:codex_sessions_viewer/src/app/runtime_session_controller.dart';
@@ -22,13 +23,26 @@ import '../test/support/test_environment.dart';
 Future<void> main() => TestEnvironment.testMain(_main);
 
 void _main() {
-  test('desktop window and monitor work areas are available', () async {
+  test('desktop window reports work areas and native bounds changes', () async {
     final manager = PluginAppWindowManager();
     addTearDown(manager.dispose);
     final frames = await const ScreenRetrieverDisplayProvider().visibleFrames();
     expect(frames, isNotEmpty);
-    expect(manager.bounds.isEmpty, isFalse);
-    manager.startTracking(() {});
+    final original = manager.bounds;
+    expect(original.isEmpty, isFalse);
+    addTearDown(() => manager.bounds = original);
+    final moved = Completer<void>();
+    manager.startTracking(() {
+      if (!moved.isCompleted) moved.complete();
+    });
+    final target = original.shift(const Offset(12, 8));
+    manager.bounds = target;
+    await moved.future.timeout(const Duration(seconds: 10));
+    final actual = manager.bounds;
+    expect(actual.left, closeTo(target.left, 1));
+    expect(actual.top, closeTo(target.top, 1));
+    expect(actual.width, closeTo(target.width, 1));
+    expect(actual.height, closeTo(target.height, 1));
   }, skip: !Platform.isWindows);
 
   test('core local workflows work together on fixtures', () async {

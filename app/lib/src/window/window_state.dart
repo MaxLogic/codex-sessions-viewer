@@ -5,6 +5,7 @@ import 'package:screen_retriever/screen_retriever.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../config/app_settings.dart';
+import '../platform/app_locations.dart';
 
 class PersistedWindowState {
   const PersistedWindowState({
@@ -102,7 +103,19 @@ class PluginAppWindowManager implements AppWindowManager {
   ListenerId? _listener;
 
   @override
-  Rect get bounds => _target.bounds.toRect();
+  Rect get bounds => placementBounds(_target, AppLocations.currentPlatform);
+
+  @visibleForTesting
+  static Rect placementBounds(Window window, AppHostPlatform platform) {
+    final frame = window.bounds.toRect();
+    // GTK restores before mapping, when frame decorations measure zero.
+    // Keep the frame origin but persist the content size, as gtk_window_resize
+    // expects, so a title bar is never added again on the next launch.
+    if (platform == AppHostPlatform.linux) {
+      return frame.topLeft & window.contentBounds.toRect().size;
+    }
+    return frame;
+  }
 
   @override
   set bounds(Rect value) => _target.bounds = value.toNative();

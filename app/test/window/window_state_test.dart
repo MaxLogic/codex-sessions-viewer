@@ -3,14 +3,34 @@ import 'dart:io';
 
 import 'package:codex_sessions_viewer/src/config/app_settings.dart';
 import 'package:codex_sessions_viewer/src/config/default_session_folders.dart';
+import 'package:codex_sessions_viewer/src/platform/app_locations.dart';
 import 'package:codex_sessions_viewer/src/platform/wsl_default_distro_detector.dart';
 import 'package:codex_sessions_viewer/src/window/window_state.dart';
 import 'package:codex_sessions_viewer/main.dart' as app;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:window_manager/window_manager.dart';
 
 void main() {
+  test(
+    'GTK round-trips the pre-show content size without adding decorations',
+    () {
+      const saved = Rect.fromLTWH(-950, 60, 800, 600);
+      final shown = _DecoratedWindow(saved);
+      expect(
+        PluginAppWindowManager.placementBounds(shown, AppHostPlatform.linux),
+        saved,
+      );
+      for (final platform in [AppHostPlatform.windows, AppHostPlatform.macos]) {
+        expect(
+          PluginAppWindowManager.placementBounds(shown, platform),
+          const Rect.fromLTWH(-950, 60, 810, 640),
+        );
+      }
+    },
+  );
+
   test('window state storage round-trips through settings.toml', () async {
     final temp = await Directory.systemTemp.createTemp('csv_window_state_');
     addTearDown(() async {
@@ -469,6 +489,25 @@ class _ThrowingWindowStateStore implements WindowStatePersistence {
 
   @override
   Future<void> save(PersistedWindowState state) async {}
+}
+
+// Before GTK maps the window it accepts a content size at a frame position.
+// Once mapped, the frame includes a title bar and borders.
+class _DecoratedWindow implements Window {
+  _DecoratedWindow(this.placement);
+  final Rect placement;
+
+  @override
+  get bounds =>
+      (placement.topLeft & Size(placement.width + 10, placement.height + 40))
+          .toNative();
+
+  @override
+  get contentBounds => placement.shift(const Offset(5, 35)).toNative();
+
+  @override
+  Never noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError(invocation.memberName.toString());
 }
 
 class _FakeDisplayProvider implements WindowDisplayProvider {
