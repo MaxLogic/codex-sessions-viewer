@@ -136,7 +136,7 @@ function New-TestEnvironment {
     $context = [pscustomobject]@{ Root = $root; Keys = $keys; Original = $original; Variables = @{}; Endpoints = @{} }
     Assert-TestSystemVariable $context $original
     # Construct from a closed set, never inherit arbitrary tool/profile overrides.
-    foreach ($key in @('PATH','SYSTEMROOT','WINDIR','COMSPEC','SYSTEMDRIVE','PATHEXT','PROGRAMFILES','PROGRAMFILES(X86)','PROGRAMW6432','PROGRAMDATA','ALLUSERSPROFILE','COMMONPROGRAMFILES','COMMONPROGRAMFILES(X86)','COMMONPROGRAMW6432','INCLUDE','LIB','LIBPATH','FLUTTER_ROOT','CARGO_HOME','RUSTUP_HOME','PUB_CACHE','CODEX_SESSIONS_COLLECTOR_EXE','CODEX_SESSIONS_HUB_EXE')) {
+    foreach ($key in @('PATH','SYSTEMROOT','WINDIR','COMSPEC','SYSTEMDRIVE','PATHEXT','PROGRAMFILES','PROGRAMFILES(X86)','PROGRAMW6432','PROGRAMDATA','ALLUSERSPROFILE','COMMONPROGRAMFILES','COMMONPROGRAMFILES(X86)','COMMONPROGRAMW6432','INCLUDE','LIB','LIBPATH','FLUTTER_ROOT','CARGO_HOME','RUSTUP_HOME','CODEX_SESSIONS_COLLECTOR_EXE','CODEX_SESSIONS_HUB_EXE')) {
         if ($original.ContainsKey($key)) { $context.Variables[$key] = $original[$key] }
     }
     foreach ($key in $keys) { $context.Variables[$key] = Join-Path $root $key }
@@ -145,7 +145,11 @@ function New-TestEnvironment {
     foreach ($pair in @(@('CARGO_HOME', '.cargo'), @('RUSTUP_HOME', '.rustup'))) {
         if (-not $context.Variables.ContainsKey($pair[0]) -and $original['USERPROFILE']) { $context.Variables[$pair[0]] = Join-Path $original['USERPROFILE'] $pair[1] }
     }
-    if (-not $context.Variables['PUB_CACHE'] -and $original['LOCALAPPDATA']) { $context.Variables['PUB_CACHE'] = Join-Path $original['LOCALAPPDATA'] 'Pub/Cache' }
+    # An empty PUB_CACHE can make Pub write into the working directory.
+    # Leave it unset for Pub's normal default in the isolated profile.
+    if (-not [string]::IsNullOrWhiteSpace($original['PUB_CACHE'])) {
+        $context.Variables['PUB_CACHE'] = $original['PUB_CACHE']
+    }
     Assert-TestPath -Context $context -LiteralPath $root
     if (-not $PSCmdlet.ShouldProcess($root, 'Allocate isolated test profile')) { return }
     New-TestRunDirectory $root
