@@ -1211,6 +1211,52 @@ fn replace_keeping_size_and_time(path: &Path, text: &str) {
 }
 
 #[test]
+fn refresh_prioritizes_new_failures_and_distinguishes_retried_files() {
+    let temp = TempDir::new("refresh-errors");
+    let db = viewer_database(&temp);
+    let home = support::codex_home(&temp, &["array_record.jsonl"]);
+    for n in 0..110 {
+        std::fs::write(
+            support::day_folder(&home).join(format!("{n}.txt")),
+            "ignored",
+        )
+        .unwrap();
+    }
+    let projects = temp.path().join("projects");
+    let folder = projects.join("example");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("broken.jsonl");
+    std::fs::write(&file, "{broken\n{}\n").unwrap();
+    for repeated in [0, 1] {
+        let output = support::scan(&db, &home, &["--json"]);
+        assert!(output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["files_failed"], 1);
+        if repeated == 0 {
+            assert!(
+                report["errors"][0]["path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("array_record.jsonl")
+            );
+        }
+        assert_eq!(report["repeated_failures"], repeated);
+        let output = collector()
+            .args(["claude", "scan", "--no-wsl-projects", "--json", "--db"])
+            .arg(&db)
+            .arg("--claude-root")
+            .arg(&projects)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["files_failed"], 1);
+        assert_eq!(report["repeated_failures"], repeated);
+        assert_eq!(report["cached_failures"], 0);
+    }
+}
+
+#[test]
 fn an_unchanged_malformed_rollout_is_not_read_again_until_it_changes() {
     let temp = TempDir::new("malformed-memo");
     let home = support::codex_home(&temp, &["malformed_line.jsonl"]);

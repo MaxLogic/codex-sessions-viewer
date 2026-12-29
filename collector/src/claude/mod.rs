@@ -276,6 +276,7 @@ pub fn collect_coordinated(
     let mut counts = ScanCounts::default();
     let mut statuses = Vec::new();
     let mut errors = Vec::new();
+    let mut repeated = Vec::new();
     let mut found: HashSet<String> = HashSet::new();
     let mut work: Vec<(String, SourceType, Resume)> = Vec::new();
     let mut scanned_roots = Vec::new();
@@ -414,7 +415,15 @@ pub fn collect_coordinated(
                         source_type,
                         Some(error.display_message()),
                     );
-                    errors.push(entry.clone());
+                    if !options.force
+                        && entry.status == "parse_error"
+                        && status_index.is_unchanged(&entry)
+                    {
+                        counts.repeated_failures += 1;
+                        repeated.push(entry.clone());
+                    } else {
+                        errors.push(entry.clone());
+                    }
                     statuses.push(entry);
                 }
             }
@@ -433,6 +442,7 @@ pub fn collect_coordinated(
     }
     counts.persistence_flushes = flushes;
 
+    errors.extend(repeated);
     // Previously collected transcripts that disappeared from a scanned root.
     // A cancelled scan did not look at every file, so it reports none.
     let mut missing_seen = HashSet::new();

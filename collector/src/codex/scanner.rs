@@ -119,6 +119,8 @@ pub struct ScanCounts {
     pub files_failed: u64,
     /// Subset of files_failed reported from the unchanged-failure cache.
     pub cached_failures: u64,
+    /// Retried sources with the same failure status as last time.
+    pub repeated_failures: u64,
     pub sessions_missing: u64,
 }
 
@@ -737,7 +739,10 @@ pub fn scan_incremental<E>(
         .map(|status| canonical_scan_path(&status.path))
         .collect();
     let mut statuses = discovery.statuses;
-    let mut errors = discovery.errors;
+    // The resident sends only the first 100 details. Keep new failures
+    // ahead of skipped, previously reported and missing files.
+    let mut errors = Vec::new();
+    let mut diagnostics = discovery.errors;
     let index = CachedIndex::new(cached);
     // Unchanged compressed/unsupported files remain in diagnostic counts, but
     // need no persistence or placeholder membership check on every scan.
@@ -792,7 +797,7 @@ pub fn scan_incremental<E>(
                     candidate.source_type,
                     Some(failure.message.clone()),
                 );
-                errors.push(entry.clone());
+                diagnostics.push(entry.clone());
                 statuses.push(entry);
                 failures.push((*failure).clone());
                 continue;
@@ -876,7 +881,15 @@ pub fn scan_incremental<E>(
                     candidate.source_type,
                     Some(error.display_message()),
                 );
-                errors.push(entry.clone());
+                if !options.force
+                    && error.kind == ParseErrorKind::UnsupportedRoot
+                    && index.status_matches(&entry)
+                {
+                    counts.repeated_failures += 1;
+                    diagnostics.push(entry.clone());
+                } else {
+                    errors.push(entry.clone());
+                }
                 statuses.push(entry);
             }
             Ok(parsed_result) => {
@@ -949,6 +962,11 @@ pub fn scan_incremental<E>(
             !discovery.failed_owners.contains(&owner)
         })
         .collect();
+    if errors.is_empty() {
+        errors = diagnostics;
+    } else {
+        errors.extend(diagnostics);
+    }
     counts.cancelled = cancel.load(Ordering::Relaxed);
     let discovery_complete = !counts.cancelled && discovery.failed_owners.is_empty();
     if !discovery_complete {

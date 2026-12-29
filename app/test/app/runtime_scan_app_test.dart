@@ -3505,10 +3505,18 @@ void main() {
         'files_parsed': 1,
         'files_failed': failed,
         'cached_failures': 14,
+        'repeated_failures': 0,
         'errors_omitted': 141093,
         'errors': List.generate(
           100,
-          (i) => {'path': 'skipped-$i', 'status': 'unsupported_format'},
+          (i) => i < failed - 14
+              ? {
+                  'path': 'broken-$i.jsonl',
+                  'status': 'parse_error',
+                  'message': 'Invalid JSON at line 2.',
+                  'current_failure': true,
+                }
+              : {'path': 'skipped-$i', 'status': 'unsupported_format'},
         ),
       });
       bridge.emit({'id': request['id'], 'event': 'done', 'cancelled': false});
@@ -3547,6 +3555,12 @@ void main() {
         final details = jsonDecode(warnings.single['details'] as String) as Map;
         expect(details['failed_this_scan'], 2);
         expect(details['cached_failures'], 14);
+        expect(details['failure_examples'], hasLength(2));
+        expect(details['failure_examples'][0]['path'], 'broken-0.jsonl');
+        expect(
+          details['failure_examples'][0]['reason'],
+          'Invalid JSON at line 2.',
+        );
       } finally {
         db.close();
       }
@@ -3574,17 +3588,24 @@ void main() {
         'id': request['id'],
         'event': 'finished',
         'command': 'codex scan',
-        'files_failed': 200,
+        'files_failed': 102,
+        'repeated_failures': 1,
         'all_configured_roots_reachable': false,
         'errors_omitted': 100,
         'unreachable_paths_omitted': 100,
         'errors': List.generate(
           100,
-          (i) => {
-            'path': 'missing-$i',
-            'status': 'missing',
-            'message': 'Missing file.',
-          },
+          (i) => i == 0
+              ? {
+                  'path': 'broken.jsonl',
+                  'status': 'parse_error',
+                  'message': 'Invalid JSON.',
+                }
+              : {
+                  'path': 'missing-$i',
+                  'status': 'missing',
+                  'message': 'Missing file.',
+                },
         ),
         'cache_repair': {
           'status': 'completed',
@@ -3660,6 +3681,11 @@ void main() {
         result.statusMessage,
         isNot(contains('session collection errors')),
       );
+      expect(
+        result.statusMessage,
+        contains('1 file could not be parsed. See the log.'),
+      );
+      expect(result.statusMessage, contains('1 file failed again.'));
       expect(
         result.statusMessage,
         contains('100 additional unreachable paths omitted.'),
